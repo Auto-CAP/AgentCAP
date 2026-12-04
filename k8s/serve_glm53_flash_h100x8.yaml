@@ -1,0 +1,101 @@
+# Serve zai-org/GLM-5.3-Flash (FP8, ~306 GiB) with vLLM nightly on 8x H100 80GB.
+# Weights are pre-downloaded at llm-cache-pvc:/models/zai-org/GLM-5.3-Flash.
+#
+#   kubectl -n eidf230ns create -f k8s/serve_glm53_flash_h100x8.yaml
+#   kubectl -n eidf230ns logs -l app=vllm-glm53flash-h100 -f      # wait for "Application startup complete"
+#   bash k8s/port_forward_llm.sh vllm-glm53flash-h100 30000        # -> http://localhost:30000/v1
+#
+# Stop (frees the 8 GPUs):
+#   kubectl -n eidf230ns delete job -l app=vllm-glm53flash-h100
+#   kubectl -n eidf230ns delete svc vllm-glm53flash-h100
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: vllm-glm53flash-h100-
+  namespace: eidf230ns
+  labels:
+    app: vllm-glm53flash-h100
+    kueue.x-k8s.io/queue-name: eidf230ns-user-queue
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels:
+        app: vllm-glm53flash-h100
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+      securityContext:
+        fsGroup: 2000
+        fsGroupChangePolicy: OnRootMismatch   # PVC root is already gid 2000; skip the recursive chown of ~1.4M files
+      volumes:
+        - name: llm-cache
+          persistentVolumeClaim:
+            claimName: llm-cache-pvc
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Gi
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:nightly
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              nvidia-smi -L
+              vllm --version || true
+              exec vllm serve /workspace/models/zai-org/GLM-5.3-Flash \
+                --served-model-name zai-org/GLM-5.3-Flash \
+                --host 0.0.0.0 --port 8000 \
+                --tensor-parallel-size 8 \
+                --tokenizer-mode glm5_next \
+                --disable-flashinfer-autotune \
+                --max-model-len 131072 \
+                --gpu-memory-utilization 0.90 \
+                --enable-auto-tool-choice \
+                --tool-call-parser glm47 \
+                --reasoning-parser glm47 \
+                --enable-prompt-tokens-details
+          ports:
+            - containerPort: 8000
+          env:
+            - name: VLLM_ENGINE_READY_TIMEOUT_S
+              value: "3600"
+            - name: VLLM_USE_RUST_FRONTEND
+              value: "1"
+            - name: HF_HOME
+              value: /tmp/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: VLLM_CACHE_ROOT
+              value: /workspace/vllm-cache
+          resources:
+            requests:
+              cpu: "32"
+              memory: 400Gi
+            limits:
+              cpu: "32"
+              memory: 400Gi
+              nvidia.com/gpu: "8"
+          volumeMounts:
+            - name: llm-cache
+              mountPath: /workspace
+            - name: dshm
+              mountPath: /dev/shm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-glm53flash-h100
+  namespace: eidf230ns
+spec:
+  selector:
+    app: vllm-glm53flash-h100
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: ClusterIP
