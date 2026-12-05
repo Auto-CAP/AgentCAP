@@ -1,13 +1,29 @@
 #!/usr/bin/env bash
-# Keep a kubectl port-forward to the LLM service alive (auto-restart on drop or hung tunnel).
+# Forward a k8s LLM service to 127.0.0.1:<local_port>.
+# Prefers direct raw TCP forwarding to the Service's NodePort (via k8s/tcp_forward.py,
+# immune to kubectl port-forward SPDY drops); falls back to watchdog kubectl port-forward.
 # Usage: bash k8s/port_forward_llm.sh <service-name> [local_port]
 set -u
 SVC="${1:?usage: port_forward_llm.sh <service-name> [local_port]}"
 PORT="${2:-8000}"
 NAMESPACE="${NAMESPACE:-eidf230ns}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-3}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-3}"
 HEALTH_MAX_FAILS="${HEALTH_MAX_FAILS:-2}"
+
+NODE_PORT="$(kubectl -n "$NAMESPACE" get svc "$SVC" -o jsonpath='{.spec.ports[0].nodePort}' 2>/dev/null)"
+if [ -n "$NODE_PORT" ]; then
+    APP_LABEL="$(kubectl -n "$NAMESPACE" get svc "$SVC" -o jsonpath='{.spec.selector.app}' 2>/dev/null)"
+    NODE_IP=""
+    if [ -n "$APP_LABEL" ]; then
+        NODE_IP="$(kubectl -n "$NAMESPACE" get pod -l "app=$APP_LABEL" --field-selector=status.phase=Running -o jsonpath='{.items[0].status.hostIP}' 2>/dev/null)"
+    fi
+    if [ -n "$NODE_IP" ] && curl -sf --max-time 3 "http://$NODE_IP:$NODE_PORT/health" >/dev/null 2>&1; then
+        echo "using direct NodePort raw TCP forward: 127.0.0.1:$PORT -> $NODE_IP:$NODE_PORT (no SPDY)"
+        exec python3 "$SCRIPT_DIR/tcp_forward.py" "$PORT" "$NODE_IP" "$NODE_PORT"
+    fi
+fi
 
 PF_PID=""
 cleanup() {
