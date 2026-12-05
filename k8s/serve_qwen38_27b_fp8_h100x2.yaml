@@ -71,6 +71,10 @@ spec:
               value: /workspace/hf_cache
             - name: VLLM_CACHE_ROOT
               value: /workspace/vllm-cache
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /workspace/flashinfer-cache
+            - name: TRITON_CACHE_DIR
+              value: /workspace/triton-cache
           resources:
             requests:
               cpu: "16"
