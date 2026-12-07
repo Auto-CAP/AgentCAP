@@ -22,8 +22,13 @@ environment through ``environment.exec`` (see ``agent_cap.harbor.tools``).
 
 Each trial writes ``<trial>/agent/capagent_result.json``: the same per-task row
 the AgentCAP CLI writes to ``results.jsonl`` (usage per role, ``turn_stats``
-with per-request TTFT/decode time/tokens). ``agent_cap.harbor.export_teas``
-joins these rows with Harbor's verifier rewards into the TEAS files.
+with per-request start time, TTFT, decode time and tokens).
+``agent_cap.harbor.export_teas`` joins these rows with Harbor's verifier rewards
+into the TEAS files.
+
+With ``profile: {url: http://<engine>, max_iterations: N}``, each trial is one
+kernel-profiling window on the engine (``agent/kernel_window.json``); see
+:mod:`agent_cap.profiling`.
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ from agent_cap.agents.types import AgentSpec, Task
 from agent_cap.harbor import RESULT_FILENAME
 from agent_cap.harbor.connection import connection_spec, resolve_endpoint
 from agent_cap.harbor.tools import HarborTools
+from agent_cap.profiling.engine import ProfileConfig, run_in_window
 
 # Roles each built-in strategy reads; used when the team comes from --model.
 DEFAULT_ROLES = {
@@ -87,6 +93,7 @@ class CAPAgent(BaseAgent):
         sequence: Optional[list] = None,
         tool_options: Optional[Mapping[str, Any]] = None,
         task_id: Optional[str] = None,
+        profile: Optional[Any] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, model_name, **kwargs)
@@ -109,6 +116,8 @@ class CAPAgent(BaseAgent):
         self.sequence = list(sequence) if sequence else None
         self.tool_options = dict(tool_options or {})
         self.task_id = task_id
+        # Kernel profiling: {url: <engine>, max_iterations: N}; each trial is one window.
+        self.profile = ProfileConfig.coerce(profile)
         self._tools: Optional[HarborTools] = None
 
     @staticmethod
@@ -152,6 +161,17 @@ class CAPAgent(BaseAgent):
         await self._tools.prepare()
 
     async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        await run_in_window(
+            self.profile, _trial_label(self.logs_dir), self.logs_dir,
+            self._run(instruction, environment, context),
+        )
+
+    async def _run(
         self,
         instruction: str,
         environment: BaseEnvironment,
@@ -249,9 +269,14 @@ class CAPAgent(BaseAgent):
         }
 
 
-def _trial_task_id(logs_dir: Path) -> str:
+def _trial_label(logs_dir: Path) -> str:
     # <jobs>/<job>/<trial>/agent -> <trial>; Harbor names trials "<task>__<suffix>".
-    trial = logs_dir.parent.name if logs_dir.name == "agent" else logs_dir.name
+    logs_dir = Path(logs_dir)
+    return logs_dir.parent.name if logs_dir.name == "agent" else logs_dir.name
+
+
+def _trial_task_id(logs_dir: Path) -> str:
+    trial = _trial_label(logs_dir)
     return trial.rsplit("__", 1)[0] if "__" in trial else trial
 
 

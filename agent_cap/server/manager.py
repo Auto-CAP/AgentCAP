@@ -19,6 +19,9 @@ class ServerConfig:
     env_vars: Dict[str, str] = field(default_factory=dict)
     extra_flags: List[str] = field(default_factory=list)
     extra_args: Dict[str, str] = field(default_factory=dict)
+    # Kernel profiling (agent_cap.profiling): "torch" or "nsys", traces under profile_dir.
+    profiler: Optional[str] = None
+    profile_dir: Optional[str] = None
 
 
 class ModelServerManager:
@@ -30,6 +33,7 @@ class ModelServerManager:
         self.stderr_log_path: Optional[Path] = None
         self._stdout_handle = None
         self._stderr_handle = None
+        self._profile_env: Dict[str, str] = {}
 
     def _build_command(self) -> List[str]:
         if self.config.engine == "sglang":
@@ -67,6 +71,12 @@ class ModelServerManager:
 
         for key, value in self.config.extra_args.items():
             cmd.extend([f"--{key}", value])
+        if self.config.profiler:
+            from agent_cap.profiling.launch import profiled_command
+
+            out = Path(self.config.profile_dir or f"kernel_traces_{self.config.engine}_{self.config.port}")
+            out.mkdir(parents=True, exist_ok=True)
+            cmd, self._profile_env = profiled_command(cmd, self.config.profiler, out, engine=self.config.engine)
         return cmd
 
     def launch(self) -> None:
@@ -81,6 +91,7 @@ class ModelServerManager:
         self._stderr_handle = self.stderr_log_path.open("w", encoding="utf-8")
         env = os.environ.copy()
         env.update(self.config.env_vars)
+        env.update(self._profile_env)
 
         self.process = subprocess.Popen(
             self.command,

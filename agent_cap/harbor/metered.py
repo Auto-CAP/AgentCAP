@@ -13,6 +13,10 @@ Each trial then also writes ``agent/meter_result.json``: the AgentCAP row (usage
 per-request ``turn_stats`` with TTFT and decode time) that
 ``agent_cap.harbor.export_teas`` turns into TEAS files.
 
+With ``profile: {url: http://<engine>}`` (and ``meter: false`` if only that is
+wanted), each trial is also one kernel-profiling window on the engine; see
+:mod:`agent_cap.profiling`.
+
 Where the proxy is reachable from: the task container must reach this host.
 ``AGENTCAP_METER_HOST`` (or the ``meter_host`` agent kwarg) names the address;
 otherwise, for Harbor's ``docker`` environment, the container's default gateway
@@ -22,6 +26,7 @@ agent runs unmetered and ``meter_result.json`` says why.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -36,6 +41,7 @@ from harbor.models.agent.name import AgentName
 
 from agent_cap.harbor import METER_FILENAME
 from agent_cap.harbor.meter import MeterServer, MeterSession, records_to_row
+from agent_cap.profiling.engine import KernelWindow, ProfileConfig
 
 # Short names for AgentCAP's own agents, next to Harbor's agent names.
 OWN_AGENTS = {
@@ -43,7 +49,7 @@ OWN_AGENTS = {
     "dsh": "agent_cap.harbor.dsh:DSHAgent",
 }
 _CACHE: Dict[str, type] = {}
-METER_KWARGS = ("meter_host", "meter")
+METER_KWARGS = ("meter_host", "meter", "profile")
 
 
 def gateway_from_proc_route(text: str) -> Optional[str]:
@@ -67,8 +73,10 @@ def metered(base: type, agent_name: Optional[str] = None) -> type:
         return _CACHE[key]
 
     class Metered(base):  # type: ignore[misc, valid-type]
-        def __init__(self, *args: Any, meter_host: Optional[str] = None, meter: bool = True, **kwargs: Any) -> None:
+        def __init__(self, *args: Any, meter_host: Optional[str] = None, meter: bool = True,
+                     profile: Optional[Any] = None, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
+            self._profile = ProfileConfig.coerce(profile)  # kernel-profiling window per trial
             self._meter_host = meter_host
             self._meter_enabled = bool(meter) and str(meter).lower() not in ("false", "0", "no")
             self._meter_session: Optional[MeterSession] = None
@@ -92,15 +100,25 @@ def metered(base: type, agent_name: Optional[str] = None) -> type:
         async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
             if self._meter_session is None and self._meter_note is None:
                 await self._meter_attach(environment)
+            window = KernelWindow(self._profile, _trial_name(Path(self.logs_dir))) if self._profile else None
+            if window is not None:
+                await window.start()
             started = time.perf_counter()
             errors: List[str] = []
             try:
-                await super().run(instruction, environment, context)
-            except BaseException as exc:  # includes Harbor's cancellation on timeout
-                errors.append(f"{type(exc).__name__}: {exc}"[:500])
-                raise
+                try:
+                    await super().run(instruction, environment, context)
+                except BaseException as exc:  # includes Harbor's cancellation on timeout
+                    errors.append(f"{type(exc).__name__}: {exc}"[:500])
+                    raise
+                finally:
+                    self._meter_write(time.perf_counter() - started, errors)
             finally:
-                self._meter_write(time.perf_counter() - started, errors)
+                if window is not None:
+                    try:
+                        await asyncio.shield(window.stop())
+                    finally:
+                        window.write(Path(self.logs_dir))
 
         # ------------------------------------------------------------------ #
 

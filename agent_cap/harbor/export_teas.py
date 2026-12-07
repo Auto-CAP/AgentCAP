@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from agent_cap.harbor import METER_FILENAME, RESULT_FILENAME
+from agent_cap.profiling.engine import KERNEL_WINDOW_FILENAME
 
 
 def iter_trial_dirs(job_dir: Path) -> List[Path]:
@@ -201,6 +202,9 @@ def trial_row(trial_dir: Path, *, pass_threshold: float = 1.0) -> Dict[str, Any]
     task_id = harbor_task.split("/", 1)[-1]
     row = _agent_row(trial_dir, result, task_id)
     row["task_id"] = task_id
+    window = _load_json(trial_dir / "agent" / KERNEL_WINDOW_FILENAME)
+    if isinstance(window, dict):  # kernel-profiling window of this trial (agent_cap.profiling)
+        row.setdefault("agentcard", {})["kernel_window"] = window
 
     rewards = _rewards(result)
     grade = _load_json(trial_dir / "verifier" / "grade.json")

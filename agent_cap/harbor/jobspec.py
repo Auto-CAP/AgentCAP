@@ -121,16 +121,19 @@ def agent_entry(
     api_format: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     meter: bool = False,
+    wrap: bool = False,
 ) -> Dict[str, Any]:
     """One Harbor ``agents:`` entry for ``harness``.
 
     ``meter=True`` wraps the harness in ``agent_cap.harbor.metered`` so a
     host-side proxy records every model request (not needed for CAPAgent,
-    which meters on the host already).
+    which meters on the host already). ``wrap=True`` uses the wrapper without
+    metering, for its other per-trial hooks (kernel-profiling windows); pass
+    ``meter: false`` in ``kwargs`` then.
     """
     check_harness(harness)
     entry: Dict[str, Any] = {}
-    if meter and harness != "capagent":
+    if (meter or wrap) and harness != "capagent":
         entry["import_path"] = f"{METERED_MODULE}:{harness}"
     elif harness in OWN_HARNESSES:
         entry["import_path"] = OWN_HARNESSES[harness]

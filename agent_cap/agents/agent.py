@@ -55,6 +55,7 @@ class Agent:
     ) -> TurnRecord:
         """Make one LLM call. Does not auto-execute tool calls (see `run`)."""
         msgs_in = list(self.state.messages)
+        start_ms = time.time() * 1000.0
         reply = await self.llm.chat(self.spec.endpoint, msgs_in, tool_schemas)
         tool_calls = list(reply.assistant.get("tool_calls") or [])
         if not tool_calls:
@@ -79,6 +80,7 @@ class Agent:
             latency_s=reply.latency_s,
             ttft_s=getattr(reply, "ttft_s", 0.0) or 0.0,
             decode_s=getattr(reply, "decode_s", 0.0) or 0.0,
+            start_ms=round(start_ms, 3),
         )
         self.state.turns.append(record)
         return record
