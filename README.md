@@ -177,7 +177,7 @@ and split them by role and by prefill/decode. Start vLLM with a profiler:
 
 ```bash
 python -m agent_cap.profiling wrap --backend torch --out traces -- \
-  vllm serve Qwen/Qwen3.5-4B --port 30000 \
+  vllm serve Qwen/Qwen3.8-27B-FP8 --port 30000 --language-model-only \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
 ```
 
@@ -186,7 +186,7 @@ window on the engine:
 
 ```bash
 python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
-  --strategy plan-execute --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1 \
+  --strategy plan-execute --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1 \
   --profile-kernels torch --profile-traces traces
 ```
 
