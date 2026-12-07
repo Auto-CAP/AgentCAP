@@ -28,8 +28,9 @@ benchmark, a harness (DeepSeek Harness, AgentCAP's own teams, Codex, ...), and a
 ### 1. Serve a model
 
 ```bash
-vllm serve Qwen/Qwen3.5-4B \
+vllm serve Qwen/Qwen3.8-27B-FP8 \
   --port 30000 \
+  --language-model-only \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3
 ```
@@ -71,7 +72,7 @@ One DSH agent:
 ```bash
 python -m agent_cap.harbor run --harness dsh --meter \
   --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
-  --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1
+  --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1
 ```
 
 An Agent Team (a lead plus 2 teammates that share the workspace):
@@ -79,7 +80,7 @@ An Agent Team (a lead plus 2 teammates that share the workspace):
 ```bash
 python -m agent_cap.harbor run --harness dsh --meter --ak teammates=2 \
   --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
-  --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1
+  --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1
 ```
 
 With the DeepSeek API instead of a local server, the key is read from `DEEPSEEK_API_KEY`:
@@ -94,7 +95,7 @@ loop and every model request run on this machine, and its `bash` and
 
 ```bash
 python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
-  --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1
+  --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1
 ```
 
 ### 5. Plan-execute
@@ -104,7 +105,7 @@ Both roles on the same endpoint:
 ```bash
 python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
   --strategy plan-execute \
-  --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1
+  --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1
 ```
 
 A different model per role: one `--role` per role, with the same fields as
@@ -116,7 +117,7 @@ A different model per role: one `--role` per role, with the same fields as
 python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
   --strategy plan-execute \
   --role 'planner=name=gpt-5.4,base_url=https://api.openai.com/v1,api_key=${OPENAI_API_KEY},use_streaming=true' \
-  --role 'executor=name=Qwen/Qwen3.5-4B,base_url=http://localhost:30000/v1,api_key=EMPTY,use_streaming=true'
+  --role 'executor=name=Qwen/Qwen3.8-27B-FP8,base_url=http://localhost:30000/v1,api_key=EMPTY,use_streaming=true'
 ```
 
 ### 6. Supervisor with workers
@@ -127,7 +128,7 @@ and stops with `DONE: ...`; workers have the tools:
 ```bash
 python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
   --strategy supervisor --ak 'role_names=[supervisor,coder,tester]' \
-  --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1
+  --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1
 ```
 
 `--strategy sequential` and custom strategies work the same way; see
@@ -174,7 +175,7 @@ one; scan trajectories before reporting NL2Repo results
 ```bash
 python -m agent_cap.harbor adapt imo-answerbench --out datasets/imo-answerbench --limit 25
 python -m agent_cap.harbor run --benchmark imo-answerbench --dataset datasets/imo-answerbench \
-  --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1 --concurrency 4
+  --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1 --concurrency 4
 ```
 
 The agent gets a `python` tool on a Jupyter kernel in the task container and
@@ -191,7 +192,7 @@ their answer to `/workspace/answer.txt`.
 |---|---|
 | `--benchmark`, `--dataset` | `nl2repo` or `imo-answerbench`, and the directory written by `adapt` |
 | `--strategy` | AgentCAP strategy: `single` (default), `plan-execute`, `supervisor`, `sequential` |
-| `--model` | `Qwen/Qwen3.5-4B` (with `--base-url`), `openai/gpt-5.4`, `anthropic/...`, `deepseek/deepseek-chat`, ... |
+| `--model` | `Qwen/Qwen3.8-27B-FP8` (with `--base-url`), `openai/gpt-5.4`, `anthropic/...`, `deepseek/deepseek-chat`, ... |
 | `--base-url` | inference endpoint (e.g. a local vLLM server) |
 | `--api-key-name` | name of the env var holding the API key (default: the provider's, e.g. `OPENAI_API_KEY`); the value is never written to files |
 | `--role ROLE=k=v,...` | one model per role instead of `--model` (repeatable) |
@@ -213,13 +214,14 @@ Details, metering, grading rules and caveats: [docs/harbor.md](docs/harbor.md).
 without task containers: tool-use benchmarks against an MCP server, IMO via
 Harmony, and the other datasets in [docs/datasets.md](docs/datasets.md).
 
-### Tool-use benchmark — MCP-ATLAS on Qwen3.5
+### Tool-use benchmark — MCP-ATLAS on Qwen3.8
 
 Serve the model with tool-call parser:
 
 ```bash
-vllm serve Qwen/Qwen3.5-4B \
+vllm serve Qwen/Qwen3.8-27B-FP8 \
   --port 30000 \
+  --language-model-only \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder \
   --reasoning-parser qwen3
 ```
@@ -235,7 +237,7 @@ Run the benchmark:
 ```bash
 python -m agent_cap.agents \
   --strategy single \
-  --model Qwen/Qwen3.5-4B \
+  --model Qwen/Qwen3.8-27B-FP8 \
   --base-url http://localhost:30000/v1 \
   --api-key dummy \
   --dataset mcp-atlas \
@@ -254,8 +256,8 @@ history and system prompt — only the engine connection is shared.
 ```bash
 python -m agent_cap.agents \
   --strategy plan-execute \
-  --agent planner=name=Qwen/Qwen3.5-4B,base_url=http://localhost:30000/v1,api_key=dummy \
-  --agent executor=name=Qwen/Qwen3.5-4B,base_url=http://localhost:30000/v1,api_key=dummy \
+  --agent planner=name=Qwen/Qwen3.8-27B-FP8,base_url=http://localhost:30000/v1,api_key=dummy \
+  --agent executor=name=Qwen/Qwen3.8-27B-FP8,base_url=http://localhost:30000/v1,api_key=dummy \
   --task "Find the largest prime under 100. Use tools if helpful." \
   --tool-backend mcp --mcp-server-url http://localhost:1984
 ```
@@ -266,9 +268,9 @@ of its choice and stops when it emits `DONE: <answer>`:
 ```bash
 python -m agent_cap.agents \
   --strategy supervisor \
-  --agent supervisor=name=Qwen/Qwen3.5-4B,base_url=http://localhost:30000/v1,api_key=dummy \
-  --agent researcher=name=Qwen/Qwen3.5-4B,base_url=http://localhost:30000/v1,api_key=dummy \
-  --agent writer=name=Qwen/Qwen3.5-4B,base_url=http://localhost:30000/v1,api_key=dummy \
+  --agent supervisor=name=Qwen/Qwen3.8-27B-FP8,base_url=http://localhost:30000/v1,api_key=dummy \
+  --agent researcher=name=Qwen/Qwen3.8-27B-FP8,base_url=http://localhost:30000/v1,api_key=dummy \
+  --agent writer=name=Qwen/Qwen3.8-27B-FP8,base_url=http://localhost:30000/v1,api_key=dummy \
   --task "Write a one-paragraph summary of the 2024 EU AI Act, then compute its character count." \
   --tool-backend mcp --mcp-server-url http://localhost:1984
 ```
