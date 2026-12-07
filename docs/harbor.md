@@ -262,6 +262,18 @@ agent and import path, model, metering sources, strategy, roles). TEAS hardware
 and engine fields still come from the `TEAS_*` environment variables, as for the
 existing CLI. `--teas-model` overrides the model name in the TEAS files.
 
+## Kernel-level profiling
+
+`--profile-kernels torch|nsys` opens one profiling window per trial on a
+self-hosted engine: `POST /start_profile` before the agent starts,
+`/stop_profile` when it ends. `--profile-scope job` opens one window for the
+whole job instead. CAPAgent opens the windows itself. For any other harness,
+the `agent_cap.harbor.metered` wrapper opens them, with `meter: false` if
+metering is off. Each window is saved as `agent/kernel_window.json`.
+`--profile-traces DIR` attributes the engine's kernels to tasks, roles and
+prefill/decode after the run (`agentcard.kernels` in `results.jsonl`, plus
+`kernels_summary.json`). See [profiling.md](profiling.md).
+
 ## Original flags
 
 These still work and write the same jobs as before:
@@ -277,7 +289,7 @@ These still work and write the same jobs as before:
 ## Tests
 
 ```bash
-pytest tests/test_harbor_integration.py tests/test_harbor_dsh.py tests/test_harbor_harness.py
+pytest tests/test_harbor_integration.py tests/test_harbor_dsh.py tests/test_harbor_harness.py tests/test_profiling.py
 AGENTCAP_DOCKER_TESTS=1 AGENTCAP_IMO_TEST_IMAGE=<built IMO task image> pytest tests/test_harbor_integration.py -k container
 ```
 

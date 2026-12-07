@@ -1043,6 +1043,9 @@ def _serialize_result(res, verbose: int) -> Dict[str, Any]:
     if getattr(res, "turns", None):
         payload["turn_stats"] = [
             {
+                "role": t.role,
+                "model": t.model,
+                "start_ms": t.start_ms,
                 "input_tokens": t.usage.input_tokens,
                 "output_tokens": t.usage.output_tokens,
                 "completion_tokens": t.usage.completion_tokens,

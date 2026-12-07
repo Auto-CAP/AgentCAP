@@ -114,6 +114,7 @@ class TurnRecord:
     latency_s: float = 0.0
     ttft_s: float = 0.0
     decode_s: float = 0.0
+    start_ms: float = 0.0  # wall-clock request start (epoch ms), to line up with server-side traces
 
 
 @dataclass

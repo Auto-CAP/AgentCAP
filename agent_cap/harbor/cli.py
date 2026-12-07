@@ -80,6 +80,19 @@ def _add_job_args(p: argparse.ArgumentParser) -> None:
     dsh.add_argument("--dsh-reasoning-effort", help="provider effort id, e.g. high (same as --effort)")
     dsh.add_argument("--dsh-version", default="0.2.0-rc.2", help="@deepseek-ai/dsh version installed in the container")
 
+    prof = p.add_argument_group("kernel profiling (self-hosted vLLM/SGLang; see docs/profiling.md)")
+    prof.add_argument("--profile-kernels", choices=["torch", "nsys"],
+                      help="open profiling windows on the engine; the engine must have been started with this "
+                           "profiler (python -m agent_cap.profiling wrap --backend ...)")
+    prof.add_argument("--profile-url", help="engine root, e.g. http://localhost:30000 (default: --base-url without /v1)")
+    prof.add_argument("--profile-engine", choices=["vllm", "sglang"], default="vllm")
+    prof.add_argument("--profile-scope", choices=["task", "job"], default="task",
+                      help="task: one window per trial (needs --concurrency 1); job: one window around the job")
+    prof.add_argument("--profile-max-iterations", type=int, default=0,
+                      help="vLLM: record at most N engine steps per window (0 = all)")
+    prof.add_argument("--profile-traces", help="directory the engine writes traces to, if this machine can read it: "
+                                               "kernels are attributed to tasks right after the run")
+
     run = p.add_argument_group("Harbor job")
     run.add_argument("--env", default="docker", help="Harbor environment type (docker, modal, ...)")
     run.add_argument("--env-import-path", help="custom Harbor environment class (module:Class)")
@@ -174,11 +187,20 @@ def _job_from_args(args: argparse.Namespace):
     meter = args.meter
     if meter is None:  # CAPAgent and DSH meter themselves; Harbor's agents go through the proxy
         meter = args.harness not in jobspec.OWN_HARNESSES
+        if args.harness == "dsh" and getattr(args, "profile_kernels", None):
+            meter = True  # kernel attribution needs request times to the millisecond; DSH's own logs are coarser
     if meter and args.harness == "capagent":
         print("note: capagent meters every request on the host already; --meter ignored", file=sys.stderr)
         meter = False
     if meter and args.meter_host:
         kwargs["meter_host"] = args.meter_host
+    profile = _profile_config(args)
+    wrap = False
+    if profile is not None and args.profile_scope == "task":
+        kwargs["profile"] = profile
+        if args.harness != "capagent" and not meter:  # the wrapper opens the windows
+            wrap = True
+            kwargs["meter"] = False
     agent = jobspec.agent_entry(
         args.harness,
         kwargs=kwargs,
@@ -188,6 +210,7 @@ def _job_from_args(args: argparse.Namespace):
         api_format=args.api_format,
         env=_kv(args.agent_env, "--ae", parse_values=False),
         meter=meter,
+        wrap=wrap,
     )
     short = args.harness.rsplit(":", 1)[-1].lower()
     if args.harness == "dsh" and args.dsh_teammates:
@@ -209,6 +232,39 @@ def _job_from_args(args: argparse.Namespace):
     if args.api_key_name and not os.environ.get(args.api_key_name):
         print(f"note: ${args.api_key_name} is not set in this shell", file=sys.stderr)
     return config, verifier_env
+
+
+def _profile_config(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
+    """--profile-* flags -> the agents' ``profile`` kwarg (None without --profile-kernels)."""
+    if not getattr(args, "profile_kernels", None):
+        return None
+    from agent_cap.profiling.engine import engine_root
+
+    url = args.profile_url or (engine_root(args.base_url) if args.base_url else None)
+    if not url:
+        raise SystemExit("--profile-kernels needs --profile-url (the self-hosted engine) when there is no --base-url")
+    if args.profile_scope == "task" and args.concurrency != 1:
+        raise SystemExit("--profile-scope task opens one window per trial and needs --concurrency 1; "
+                         "use --profile-scope job to profile concurrent trials")
+    config: Dict[str, Any] = {"url": engine_root(url), "engine": args.profile_engine, "backend": args.profile_kernels}
+    if args.profile_max_iterations:
+        config["max_iterations"] = int(args.profile_max_iterations)
+    return config
+
+
+def _attribute_kernels(args: argparse.Namespace, results: Path) -> None:
+    from agent_cap.profiling.cli import attribute_results, format_summary
+
+    traces = Path(args.profile_traces)
+    if not traces.exists():
+        print(f"kernel traces: {traces} does not exist on this machine", file=sys.stderr)
+        return
+    summary, _, summary_path = attribute_results(results, [traces])
+    print(format_summary(summary))
+    print(f"kernel summary: {summary_path}")
+    if not summary["traces"]:
+        print("no traces found yet; with nsys, reports may appear only after the engine exits. Then run:\n"
+              f"  python -m agent_cap.profiling attribute --results {results} --traces {traces}", file=sys.stderr)
 
 
 def cmd_adapt(args: argparse.Namespace) -> int:
@@ -247,6 +303,9 @@ def cmd_job(args: argparse.Namespace) -> int:
     jobspec.validate_job_config(config)
     path = jobspec.write_job_config(config, Path(args.out))
     print(f"wrote {path}")
+    if getattr(args, "profile_kernels", None) and args.profile_scope == "job":
+        print("note: --profile-scope job windows are opened by `python -m agent_cap.harbor run`, not by the job file; "
+              "open one by hand with `python -m agent_cap.profiling start/stop`", file=sys.stderr)
     if verifier_env:
         names = ", ".join(sorted(verifier_env))
         print(f"verifier reads {names} from the environment of `harbor run`")
@@ -267,7 +326,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         env.setdefault(key, os.path.expandvars(value))
     # --yes: Harbor otherwise asks before loading [verifier.env] variables.
     print(f"harbor run -c {job_yaml} --yes", file=sys.stderr)
-    rc = subprocess.run([harbor, "run", "-c", str(job_yaml), "--yes"], env=env).returncode
+    job_window = None
+    profile = _profile_config(args)
+    if profile is not None and args.profile_scope == "job":
+        from agent_cap.profiling.engine import ProfileConfig, SyncWindow
+
+        job_window = SyncWindow(ProfileConfig.coerce(profile), config["job_name"])
+        if not job_window.start():
+            print(f"kernel profiling window did not start: {job_window.window.record['errors']}", file=sys.stderr)
+    try:
+        rc = subprocess.run([harbor, "run", "-c", str(job_yaml), "--yes"], env=env).returncode
+    finally:
+        if job_window is not None:
+            job_window.stop()
+            job_dir.mkdir(parents=True, exist_ok=True)
+            job_window.window.write(job_dir)
     if args.no_export:
         return rc
     if not job_dir.is_dir():
@@ -277,6 +350,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     metrics, results = _export(job_dir, out_dir, dataset=args.teas_dataset or args.benchmark,
                                model=args.teas_model or args.model)
     print(f"results: {results}" + (f"\nTEAS metrics: {metrics}" if metrics else ""))
+    if profile is not None:
+        if args.profile_traces:
+            _attribute_kernels(args, results)
+        else:
+            print("kernel traces: attribute them to tasks with\n"
+                  f"  python -m agent_cap.profiling attribute --results {results} --traces <engine trace dir>")
     return rc
 
 

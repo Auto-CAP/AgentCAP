@@ -169,6 +169,37 @@ An agent can download a reference implementation from PyPI instead of writing
 one; scan trajectories before reporting NL2Repo results
 ([docs/harbor.md](docs/harbor.md#nl2repo)).
 
+### 9. Kernel-level profiling (optional)
+
+For a self-hosted engine, AgentCAP can record the GPU kernels behind each task
+and split them by role and by prefill/decode. Start vLLM with a profiler:
+
+```bash
+python -m agent_cap.profiling wrap --backend torch --out traces -- \
+  vllm serve Qwen/Qwen3.5-4B --port 30000 \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
+```
+
+Then add `--profile-kernels` to any run above. Each task becomes one profiling
+window on the engine:
+
+```bash
+python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
+  --strategy plan-execute --model Qwen/Qwen3.5-4B --base-url http://localhost:30000/v1 \
+  --profile-kernels torch --profile-traces traces
+```
+
+Each row in `results.jsonl` then has `agentcard.kernels`:
+
+* GPU busy and idle time;
+* kernel time by category (GEMM, attention, communication, ...);
+* the same per role, split into prefill and decode.
+
+`kernels_summary.json` lists the top kernels. `--backend nsys` uses Nsight
+Systems instead, with lower overhead. Profiled runs are slower, so take latency
+numbers from a separate run without profiling. Details and caveats:
+[docs/profiling.md](docs/profiling.md).
+
 ### IMO-AnswerBench on Harbor
 
 ```bash
@@ -313,6 +344,7 @@ python -m agent_cap.agents --mock --strategy plan-execute --task "compute 1+1"
 | [docs/agents/protocols.md](docs/agents/protocols.md) | LLM protocols (openai default, harmony opt-in, mock) |
 | [docs/agents/serving.md](docs/agents/serving.md) | vLLM / sglang launch flags per model family |
 | [docs/agents/extending.md](docs/agents/extending.md) | Recipes for custom strategies, protocols, tools, evaluators |
+| [docs/profiling.md](docs/profiling.md) | Kernel-level profiling: GPU kernels per task, role, request, prefill/decode (vLLM torch profiler / Nsight Systems) |
 | [docs/harbor.md](docs/harbor.md) | Any harness on Harbor (CAPAgent, DeepSeek Harness, Codex, Claude Code, ...): one set of flags, metering proxy, IMO-AnswerBench and NL2Repo, TEAS export |
 
 ## Citation
