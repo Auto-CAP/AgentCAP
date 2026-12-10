@@ -347,6 +347,7 @@ python -m agent_cap.agents --mock --strategy plan-execute --task "compute 1+1"
 | [docs/agents/serving.md](docs/agents/serving.md) | vLLM / sglang launch flags per model family |
 | [docs/agents/extending.md](docs/agents/extending.md) | Recipes for custom strategies, protocols, tools, evaluators |
 | [docs/profiling.md](docs/profiling.md) | Kernel-level profiling: GPU kernels per task, role, request, prefill/decode (vLLM torch profiler / Nsight Systems) |
+| [docs/metrics.md](docs/metrics.md) | Complete reference table of benchmark, TEAS, and GPU kernel profiling metrics |
 | [docs/harbor.md](docs/harbor.md) | Any harness on Harbor (CAPAgent, DeepSeek Harness, Codex, Claude Code, ...): one set of flags, metering proxy, IMO-AnswerBench and NL2Repo, TEAS export |
 
 ## Citation
