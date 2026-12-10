@@ -84,7 +84,7 @@ wait_for_docker() {
 rolling_sampler() {
     local job_name=$1
     local stop_flag=$2
-    local win=0
+    local win="${ROLLING_START_INDEX:-0}"
     # Wait briefly for containers to start issuing LLM requests before first sample.
     for _ in $(seq 1 90); do
         [ -f "$stop_flag" ] && return 0
@@ -212,14 +212,26 @@ run_job() {
             sampler_pid=$!
         fi
 
-        log "START $name (attempt $attempt, profile_mode=$PROFILE_MODE)"
-        python -m agent_cap.harbor run --harness dsh --meter \
-            --benchmark nl2repo --dataset "$DATASET" \
-            --model "$MODEL" --base-url "$BASE_URL" \
-            --ak context_window="$CONTEXT_WINDOW" \
-            --ak max_tokens="$MAX_TOKENS" \
-            --job-name "$name" "${extra_prof[@]}" "$@" 2>&1 | tee "$LOG_DIR/$name.log"
-        rc=${PIPESTATUS[0]}
+        if [ -d "jobs/$name" ]; then
+            log "RESUME $name (attempt $attempt, profile_mode=$PROFILE_MODE)"
+            harbor jobs resume --job-path "jobs/$name" 2>&1 | tee -a "$LOG_DIR/$name.log"
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -eq 0 ]; then
+                log "EXPORT $name -> results/harbor/$name"
+                python -m agent_cap.harbor export --job-dir "jobs/$name" --dataset nl2repo \
+                    --out "results/harbor/$name" --model "$MODEL" 2>&1 | tee -a "$LOG_DIR/$name.log"
+                rc=${PIPESTATUS[0]}
+            fi
+        else
+            log "START $name (attempt $attempt, profile_mode=$PROFILE_MODE)"
+            python -m agent_cap.harbor run --harness dsh --meter \
+                --benchmark nl2repo --dataset "$DATASET" \
+                --model "$MODEL" --base-url "$BASE_URL" \
+                --ak context_window="$CONTEXT_WINDOW" \
+                --ak max_tokens="$MAX_TOKENS" \
+                --job-name "$name" "${extra_prof[@]}" "$@" 2>&1 | tee "$LOG_DIR/$name.log"
+            rc=${PIPESTATUS[0]}
+        fi
 
         if [ -n "$sampler_pid" ]; then
             touch "$stop_flag"
