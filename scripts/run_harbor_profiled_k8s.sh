@@ -37,6 +37,8 @@ TEAMMATES="${TEAMMATES:-2}"
 K8S_NS="${K8S_NS:-eidf230ns}"
 K8S_APP="${K8S_APP:-vllm-qwen38-27b-fp8-h100-prof}"
 REMOTE_TRACE_DIR="${REMOTE_TRACE_DIR:-/workspace/traces/qwen38_27b_fp8}"
+PORTFWD_TMUX_WINDOW="${PORTFWD_TMUX_WINDOW:-qwen38:portfwd}"
+TASK_NAMES="${TASK_NAMES:-}"
 
 PROFILE_MODE="${PROFILE_MODE:-rolling}"               # rolling | task
 ROLLING_INTERVAL_SEC="${ROLLING_INTERVAL_SEC:-420}"   # 7 min between rolling samples
@@ -275,8 +277,13 @@ for stage in "${STAGES[@]}"; do
                 --concurrency "$CONCURRENCY"
             ;;
         team2-full)
-            run_job "nl2repo-${TAG}-dsh-team${TEAMMATES}-prof-full-${STAMP}" \
-                --ak teammates="$TEAMMATES" --concurrency "$CONCURRENCY"
+            if [ -n "$TASK_NAMES" ]; then
+                run_job "nl2repo-${TAG}-dsh-team${TEAMMATES}-prof-full-${STAMP}" \
+                    --ak teammates="$TEAMMATES" --concurrency "$CONCURRENCY" --task-names "$TASK_NAMES"
+            else
+                run_job "nl2repo-${TAG}-dsh-team${TEAMMATES}-prof-full-${STAMP}" \
+                    --ak teammates="$TEAMMATES" --concurrency "$CONCURRENCY"
+            fi
             ;;
         *)
             log "FATAL: unknown stage '$stage' (expected: mathverify, single-full, team2-full)"
@@ -291,6 +298,6 @@ if [ "$AUTO_RELEASE_GPUS" = "1" ]; then
     log "AUTO_RELEASE_GPUS=1 — releasing 2x H100 GPUs (app=${K8S_APP})"
     kubectl -n "$K8S_NS" delete job -l "app=${K8S_APP}" --ignore-not-found 2>&1 | tee -a "$LOG_DIR/queue.log"
     kubectl -n "$K8S_NS" delete svc "${K8S_APP}" --ignore-not-found 2>&1 | tee -a "$LOG_DIR/queue.log"
-    tmux kill-window -t qwen38:portfwd 2>/dev/null || true
+    tmux kill-window -t "${PORTFWD_TMUX_WINDOW}" 2>/dev/null || true
     log "GPUs released."
 fi
