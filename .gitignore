@@ -115,3 +115,6 @@ server_sglang_*
 # codex files
 .codex
 .venv-*/
+
+# Harbor job directories (python -m agent_cap.harbor run --jobs-dir jobs)
+jobs/

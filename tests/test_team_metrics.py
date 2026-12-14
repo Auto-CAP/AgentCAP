@@ -1,0 +1,194 @@
+"""Multi-agent metrics (docs/metrics.md section 5) on hand-computed rows."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agent_cap.metrics.cli import main as metrics_main
+from agent_cap.metrics.team import compare, demand_curve, job_from_results, job_metrics, kv_demand, task_metrics
+
+T0 = 1_795_000_000_000.0
+
+
+def req(role, start_s, dur_s, inp, cached, out):
+    return {"role": role, "start_ms": T0 + start_s * 1000, "latency_s": dur_s, "ttft_s": 0.1,
+            "input_tokens": inp, "cached_tokens": cached, "output_tokens": out}
+
+
+def team_row(agent_s=10.0):
+    """lead 0-2 s, worker1 1-3 s (overlap 1 s), lead 6-7 s; the agent ran 0-10 s."""
+    return {
+        "task_id": "t", "eval_passed": True, "e2e_latency_s": 10.0,
+        "turn_stats": [req("lead", 0, 2, 1000, 600, 10), req("worker1", 1, 2, 500, 0, 20), req("lead", 6, 1, 1200, 1000, 5)],
+        "agentcard": {"agent_execution": {"started_ms": T0, "finished_ms": T0 + agent_s * 1000}},
+    }
+
+
+def single_rows():
+    rows = []
+    for task, passed in (("t", True), ("u", False)):
+        rows.append({"task_id": task, "eval_passed": passed, "e2e_latency_s": 8.0,
+                     "turn_stats": [req("agent", 0, 1, 800, 0, 10), req("agent", 3, 1, 900, 0, 10)],
+                     "agentcard": {"agent_execution": {"started_ms": T0, "finished_ms": T0 + 8000}}})
+    return rows
+
+
+def test_task_metrics():
+    assert task_metrics(team_row()) == {"request_duty": 0.4, "parallelism": 1.25}  # 4 s of requests in 10 s
+
+
+def test_job_metrics_team():
+    j = job_metrics([team_row()], gpus=2, wall_time_s=999.0)
+    assert (j["accuracy"], j["request_duty"], j["parallelism"]) == (1.0, 0.4, 1.25)
+    assert j["cache_hit"] == round(1600 / 2700, 4) and j["io_ratio"] == round(2700 / 35, 1)
+    # GPU time: the agent's 10 s on 2 GPUs (the job wall time is not used)
+    assert j["inputs"]["time_basis"] == "agent execution" and j["inputs"]["gpu_time_s"] == 10.0
+    assert j["gpu_hours_per_solved"] == round(20 / 3600, 4) and j["tokens_per_task"] == 2735
+    assert j["kv_token_s_per_task"] == 1010 * 6 + 1205 + 520 * 2 and j["kv_waiting_share"] == round(4040 / 8305, 4)
+    lead = j["by_role"]["lead"]
+    assert lead["kv_share"] == round(7265 / 8305, 4) and lead["kv_waiting_share"] == round(4040 / 7265, 4)
+    assert lead["cache_hit"] == round(1600 / 2200, 4) and lead["requests"] == 2
+    assert j["mfu"] is None and j["kv_usage_p95"] is None  # no engine metrics given
+
+
+def test_gpu_time_falls_back_to_wall_time():
+    j = job_metrics([{"task_id": "x", "eval_passed": True}], gpus=1, wall_time_s=3600.0)
+    assert j["inputs"]["time_basis"] == "job wall time" and j["gpu_hours_per_solved"] == 1.0
+    assert job_metrics([{"task_id": "x"}])["gpu_hours_per_solved"] is None
+
+
+def test_compare_team_with_baseline():
+    team = job_metrics([team_row()], gpus=2)
+    base = job_metrics(single_rows(), gpus=2)  # two tasks running 0-8 s at once: 8 s of GPU time
+    c = compare(team, base)
+    assert c["accuracy_delta"] == 0.5
+    assert c["gpu_hours_per_task_change"] == pytest.approx((10 / 1) / (8 / 2) - 1, abs=1e-3)
+    assert c["tokens_per_task_change"] == pytest.approx(2735 / 1720 - 1, abs=1e-3)
+    assert c["kv_token_s_per_task_change"] == pytest.approx(8305 / (810 * 3 + 910) - 1, abs=1e-3)
+
+
+def test_kv_demand_counts_context_held_until_next_call():
+    row = team_row()
+    d = kv_demand(row)
+    # lead: 1010 tokens 0-6 s (2 s in the call, 4 s waiting), then 1205 tokens for its last call (1 s)
+    # worker1: 520 tokens during its only call (2 s)
+    assert d["by_role"]["lead"] == {"token_s": 1010 * 6 + 1205 * 1, "waiting_token_s": 1010 * 4}
+    assert d["by_role"]["worker1"] == {"token_s": 520 * 2}
+    assert d["token_s"] == 8305 and d["waiting_token_s"] == 4040 and d["peak_context"] == 1205
+    curve = demand_curve([row], capacity_tokens=1200)
+    # 0-1 s 1010, 1-3 s 1010 + 520 = 1530, 3-6 s 1010, 6-7 s 1205: above 1200 during 3 of 7 s
+    assert curve["peak_tokens"] == 1530 and curve["peak_over_capacity"] == 1.275
+    assert curve["time_over_capacity"] == round(3 / 7, 4) and curve["mean_tokens"] == round(8305 / 7)
+
+
+PROM = """# HELP vllm:kv_cache_usage_perc KV-cache usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} %(kv)s
+vllm:num_requests_running{engine="0",model_name="m"} %(run)s
+vllm:num_requests_waiting{engine="0",model_name="m"} 1.0
+vllm:num_preemptions_total{engine="0",model_name="m"} %(pre)s
+vllm:prefix_cache_queries_total{engine="0",model_name="m"} %(q)s
+vllm:prefix_cache_hits_total{engine="0",model_name="m"} %(h)s
+vllm:prompt_tokens_total{engine="0",model_name="m"} %(q)s
+vllm:generation_tokens_total{engine="0",model_name="m"} 100.0
+vllm:estimated_flops_per_gpu_total{engine="0",model_name="m"} %(fl)s
+vllm:cache_config_info{block_size="16",num_gpu_blocks="1000",enable_prefix_caching="True"} 1.0
+"""
+
+
+def test_engine_snapshot_and_summary():
+    from agent_cap.metrics.engine import snapshot, summarize
+
+    a = snapshot(PROM % dict(kv=0.5, run=2, pre=3, q=1000, h=900, fl=0), 0.0)
+    b = snapshot(PROM % dict(kv=1.0, run=4, pre=7, q=3000, h=1900, fl=100e12), 10_000.0)
+    idle = snapshot(PROM % dict(kv=0.0, run=0, pre=7, q=3000, h=1900, fl=100e12), 12_000.0)
+    assert a["kv_capacity_tokens"] == 16000 and a["kv_usage"] == 0.5 and b["preemptions"] == 7
+    s = summarize([a, b, idle], peak_tflops=1000.0)
+    assert s["preemptions"] == 4 and s["prefix_hit_rate"] == 0.5  # 1000 of 2000 new queries hit
+    assert s["prefill_tokens_computed"] == 1000
+    assert s["kv_full_fraction"] == 0.5 and s["kv_usage_p95"] == 1.0  # the idle sample does not count
+    assert s["engine_busy_fraction"] == round(2 / 3, 4)
+    assert s["achieved_tflops_per_gpu"] == round(100 / 12, 2) and s["mfu"] == round(100 / 12 / 1000, 4)
+
+
+def test_report_reads_engine_metrics(tmp_path):
+    from agent_cap.metrics.engine import snapshot
+
+    (tmp_path / "results.jsonl").write_text(json.dumps(team_row()) + "\n")
+    rows = [snapshot(PROM % dict(kv=kv, run=1, pre=p, q=q, h=h, fl=0), t)
+            for t, kv, p, q, h in ((0, 0.9, 0, 0, 0), (2000, 1.0, 2, 1000, 400))]
+    (tmp_path / "engine_metrics.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    j = job_from_results(tmp_path / "results.jsonl", gpus=1)
+    assert j["kv_usage_p95"] == 1.0 and j["preemptions_per_task"] == 2.0 and j["engine_prefix_hit_rate"] == 0.4
+    assert j["recomputed_prefill_per_solved"] == 600 and j["kv_demand"]["capacity_tokens"] == 16000
+
+
+def test_report_cli(tmp_path, capsys):
+    for name, rows in (("team", [team_row()]), ("single", single_rows())):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert metrics_main(["report", "--results", str(tmp_path / "team" / "results.jsonl"),
+                         "--baseline", str(tmp_path / "single" / "results.jsonl"), "--gpus", "2"]) == 0
+    out = json.loads((tmp_path / "team" / "team_metrics.json").read_text())
+    assert out["job"]["inputs"]["gpu_time_s"] == 10.0 and out["vs_baseline"]["accuracy_delta"] == 0.5
+    text = capsys.readouterr().out
+    assert "1. Compute is idle" in text and "this job vs baseline: accuracy +50.0 pp" in text
+
+
+# --------------------------------------------------------------------------- #
+# Concurrency sweep verdict
+# --------------------------------------------------------------------------- #
+
+def _sweep(cfg, points):
+    return [{"config": cfg, "concurrency": c, "tasks_per_gpu_hour": t, "kv_usage_p95": kv,
+             "preemptions_per_task": pre, "mfu": mfu, "engine_busy_fraction": 0.9}
+            for c, t, kv, pre, mfu in points]
+
+
+def test_sweep_verdicts():
+    from agent_cap.metrics.sweep import label, verdict
+
+    rows = (_sweep("team2", [(1, 10, 0.3, 0, 0.05), (4, 30, 0.97, 2, 0.12), (8, 31, 1.0, 9, 0.13)])
+            + _sweep("dense", [(1, 10, 0.2, 0, 0.3), (4, 30, 0.5, 0, 0.7), (8, 30, 0.5, 0, 0.72)])
+            + _sweep("tools", [(1, 10, 0.2, 0, 0.05), (4, 12, 0.3, 0, 0.06), (8, 12, 0.3, 0, 0.06)])
+            + _sweep("rising", [(1, 10, 0.2, 0, 0.05), (2, 20, 0.3, 0, 0.06)]))
+    v = verdict(rows)
+    assert (v["team2"]["saturation_concurrency"], v["team2"]["verdict"]) == (4, "memory-bound")
+    assert v["dense"]["verdict"] == "compute-bound"
+    assert v["tools"]["verdict"] == "bound elsewhere" and v["tools"]["saturation_concurrency"] == 4
+    assert v["rising"]["verdict"].startswith("not saturated")
+    assert label("results/harbor/sweep-plan-execute-c16-20261214/results.jsonl") == ("plan-execute", 16)
+    assert label("results/harbor/sweep-team2-c4-x/results.jsonl") == ("team2", 4)
+
+
+def test_sweep_cli_writes_csv_and_json(tmp_path):
+    for cfg, c in (("single", 1), ("single", 2), ("team2", 1), ("team2", 2)):
+        d = tmp_path / f"sweep-{cfg}-c{c}-x"
+        d.mkdir()
+        rows = single_rows() if cfg == "single" else [team_row()]
+        (d / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = tmp_path / "sweep.csv"
+    results = sorted(str(p) for p in tmp_path.glob("sweep-*/results.jsonl"))
+    assert metrics_main(["sweep", "--results", *results, "--gpus", "1", "--out", str(out)]) == 0
+    data = json.loads(out.with_suffix(".json").read_text())
+    assert {(r["config"], r["concurrency"]) for r in data["rows"]} == {("single", 1), ("single", 2), ("team2", 1), ("team2", 2)}
+    assert "lead" in data["rows"][-1]["by_role"] and out.read_text().startswith("config,concurrency")
+
+
+def test_export_records_agent_execution(tmp_path):
+    from agent_cap.harbor.export_teas import trial_row
+    from agent_cap.metrics.team import agent_interval_ms
+
+    trial = tmp_path / "math-verify__a"
+    (trial / "agent").mkdir(parents=True)
+    (trial / "result.json").write_text(json.dumps({
+        "task_name": "nl2repo/math-verify", "verifier_result": {"rewards": {"reward": 1.0}},
+        "agent_execution": {"started_at": "2026-12-14T10:00:00Z", "finished_at": "2026-12-14T10:01:30Z"}}))
+    (trial / "agent" / "capagent_result.json").write_text(json.dumps({"task_id": "math-verify", "turn_stats": []}))
+    row = trial_row(trial)
+    ex = row["agentcard"]["agent_execution"]
+    assert ex["finished_ms"] - ex["started_ms"] == 90_000.0
+    assert agent_interval_ms(row) == (ex["started_ms"], ex["finished_ms"])

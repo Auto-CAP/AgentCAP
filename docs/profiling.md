@@ -1,12 +1,15 @@
 # Kernel-level profiling
 
+> **Deferred.** The multi-agent metrics ([metrics.md §5](metrics.md#5-multi-agent-metrics))
+> do not use kernel traces. This page documents `agent_cap.profiling` for later use.
+
 AgentCAP can record the GPU kernels a self-hosted inference engine (vLLM, or
 SGLang with the torch profiler) runs for each task, and assign them to the
 task's model requests. For each task it then reports how long the GPU computed
 for it and how long it sat idle (while the agent ran tools), and splits the GPU
 time by role (planner, executor, teammates, ...), by phase (prefill, decode)
 and by kind of kernel (matrix multiplication, attention, communication, ...).
-[metrics.md §5](metrics.md#5-gpu-kernel-level-profiling) defines every number.
+[metrics.md, appendix](metrics.md#appendix-gpu-kernel-level-profiling-deferred) defines every number.
 
 API models have no kernels to record. In a team with mixed deployments, only the
 roles served by the profiled engine get GPU numbers.
@@ -98,12 +101,12 @@ the native runner (`python -m agent_cap.agents`): its `turn_stats` carry
 `python -m agent_cap.profiling start --url http://localhost:30000` and
 `... stop`.
 
-What the added fields mean: [metrics.md §5](metrics.md#5-gpu-kernel-level-profiling).
+What the added fields mean: [metrics.md, appendix](metrics.md#appendix-gpu-kernel-level-profiling-deferred).
 
 ## Metrics
 
 Every number in `agentcard.kernels`, `turn_stats` and `kernels_summary.json` is
-defined in [metrics.md §5](metrics.md#5-gpu-kernel-level-profiling): what each
+defined in [metrics.md, appendix](metrics.md#appendix-gpu-kernel-level-profiling-deferred): what each
 field measures, its unit (wall seconds or GPU-seconds), how the numbers add up,
 what each kernel category is, which numbers to use with per-task windows versus
 rolling sampling, and how to check that the attribution can be trusted.

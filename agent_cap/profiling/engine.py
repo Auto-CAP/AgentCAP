@@ -38,10 +38,7 @@ def profile_prefix(label: str) -> str:
     return out or "agentcard"
 
 
-def engine_root(url: str) -> str:
-    """http://host:30000/v1 -> http://host:30000 (the profiling endpoints are at the root)."""
-    url = url.rstrip("/")
-    return url[: -len("/v1")] if url.endswith("/v1") else url
+from agent_cap.metrics.engine import engine_root  # noqa: E402  (shared with the engine sampler)
 
 
 @dataclass

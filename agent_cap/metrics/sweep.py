@@ -13,7 +13,7 @@ that point it reads what is exhausted and gives a verdict:
 * **not saturated**: throughput still grows at the highest concurrency run.
 
 The thresholds are choices, reported with the numbers so they can be checked.
-See docs/metrics.md section 6.
+See docs/metrics.md section 5.
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from agent_cap.profiling.insights import job_from_results
+from agent_cap.metrics.team import job_from_results
 
 COLUMNS = [
     "config", "concurrency", "tasks", "accuracy", "tasks_per_gpu_hour", "solved_per_gpu_hour",
-    "gpu_hours_per_solved", "request_duty", "engine_busy_fraction", "mfu", "achieved_tflops_per_gpu",
+    "gpu_hours_per_solved", "tokens_per_task", "request_duty", "engine_busy_fraction", "mfu", "achieved_tflops_per_gpu",
     "kv_usage_p95", "kv_full_fraction", "preemptions_per_task", "engine_prefix_hit_rate",
-    "recomputed_prefill_per_solved", "kv_token_s_per_task", "kv_waiting_share",
+    "recomputed_prefill_per_solved", "kv_token_s_per_task", "kv_token_s_per_solved", "kv_waiting_share",
     "peak_over_capacity", "time_over_capacity",
 ]
 _NAME = re.compile(r"^(?:sweep-)?(?P<config>.+?)-c(?P<c>\d+)(?:-|$)")
@@ -50,7 +50,8 @@ def sweep_rows(results: Sequence[Path], **opts: Any) -> List[Dict[str, Any]]:
         demand = job.get("kv_demand") or {}
         row = {"config": config, "concurrency": conc, **{k: job.get(k) for k in COLUMNS if k in job},
                "peak_over_capacity": demand.get("peak_over_capacity"),
-               "time_over_capacity": demand.get("time_over_capacity")}
+               "time_over_capacity": demand.get("time_over_capacity"),
+               "by_role": job.get("by_role") or {}}
         rows.append(row)
     rows.sort(key=lambda r: (r["config"], r["concurrency"] if r["concurrency"] is not None else 1 << 30))
     return rows

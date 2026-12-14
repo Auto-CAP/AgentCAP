@@ -1,4 +1,4 @@
-"""Sample a vLLM engine's /metrics during a run, and summarise memory pressure and compute use.
+"""Sample a vLLM engine's /metrics during a run; summarise memory pressure and compute use.
 
 vLLM exposes Prometheus metrics at ``<engine>/metrics``. The ones read here:
 
@@ -29,6 +29,12 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
+
+def engine_root(url: str) -> str:
+    """http://host:30000/v1 -> http://host:30000 (/metrics is at the root)."""
+    url = url.rstrip("/")
+    return url[: -len("/v1")] if url.endswith("/v1") else url
+
 
 # field -> candidate metric names (first present wins); gauges ending in _perc are averaged over series
 FIELDS = {
@@ -93,8 +99,6 @@ class EngineSampler:
     """Polls ``<engine>/metrics`` every ``interval_s`` in a thread; one JSON line per sample."""
 
     def __init__(self, url: str, out: Path, interval_s: float = 2.0):
-        from agent_cap.profiling.engine import engine_root
-
         self.url = engine_root(url) + "/metrics"
         self.out = Path(out)
         self.interval_s = float(interval_s)
@@ -203,4 +207,4 @@ def summarize(
     return {k: v for k, v in out.items() if v is not None}
 
 
-__all__ = ["EngineSampler", "FIELDS", "load_samples", "parse_prometheus", "snapshot", "summarize"]
+__all__ = ["EngineSampler", "FIELDS", "engine_root", "load_samples", "parse_prometheus", "snapshot", "summarize"]

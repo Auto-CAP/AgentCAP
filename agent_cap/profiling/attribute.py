@@ -30,6 +30,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from agent_cap.metrics.requests import merge, request_timings
 from agent_cap.profiling.kernels import CATEGORIES, Kernel, short_name
 from agent_cap.profiling.traces import Trace
 
@@ -59,49 +60,6 @@ class Request:
     shared: float = 0.0
     phase: Dict[str, float] = field(default_factory=lambda: defaultdict(float))
     cats: Dict[str, float] = field(default_factory=lambda: defaultdict(float))
-
-
-def request_timings(row: Mapping[str, Any]) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], str]:
-    """``(timing, target)`` pairs for a row's requests, and where the times come from.
-
-    The times are the row's ``turn_stats``, unless the metering proxy also saw
-    the requests (``agentcard.meter``, e.g. DSH behind ``--meter``). The proxy
-    times them on the host, next to the engine, while a harness's own logs can be
-    coarse (DSH logs whole milliseconds and often no first-token time). Each
-    proxy record is then paired with the harness's entry for the same request
-    (same output tokens and the same input tokens, with or without the cached
-    ones; else the same output tokens and a start within 1 s; nearest start
-    wins), which keeps the harness's role and receives the GPU times.
-    """
-    own = [st for st in (row.get("turn_stats") or []) if isinstance(st, dict)]
-    meter = (((row.get("agentcard") or {}).get("meter") or {}).get("turn_stats")) or []
-    if not meter:
-        return [(st, st) for st in own], "turn_stats"
-    unused = list(own)
-    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    for rec in sorted((m for m in meter if isinstance(m, dict)), key=lambda m: float(m.get("start_ms") or 0)):
-        t = float(rec.get("start_ms") or 0)
-        same = [st for st in unused if _same_tokens(st, rec)]
-        if not same:  # token counts disagree (another usage convention): same output, started within 1 s
-            same = [st for st in unused if st.get("output_tokens") == rec.get("output_tokens")
-                    and abs(float(st.get("start_ms") or 0) - t) <= 1000]
-        if same:
-            match = min(same, key=lambda st: abs(float(st.get("start_ms") or 0) - t))
-            unused.remove(match)
-            pairs.append((rec, match))
-        else:
-            pairs.append((rec, rec))
-    return pairs, "meter-proxy"
-
-
-def _same_tokens(own: Mapping[str, Any], rec: Mapping[str, Any]) -> bool:
-    """Same request by token counts. The proxy's input includes cached tokens (OpenAI usage);
-    a harness may count its input without them."""
-    if own.get("output_tokens") != rec.get("output_tokens"):
-        return False
-    mine, theirs = int(own.get("input_tokens") or 0), int(rec.get("input_tokens") or 0)
-    return mine in (theirs, theirs - int(rec.get("cached_tokens") or 0)) or \
-        mine + int(own.get("cached_tokens") or 0) == theirs
 
 
 def requests_from_rows(rows: Sequence[Mapping[str, Any]], models: Optional[Iterable[str]] = None) -> List[Request]:
@@ -154,16 +112,6 @@ class Busy:
 
     def between(self, a: float, b: float) -> float:
         return max(0.0, self.before(b) - self.before(a)) if b > a else 0.0
-
-
-def merge(intervals: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
-    out: List[Tuple[int, int]] = []
-    for a, b in sorted(intervals):
-        if out and a <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], b))
-        else:
-            out.append((a, b))
-    return out
 
 
 def align(
@@ -412,4 +360,4 @@ def _role_out(v: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
-__all__ = ["Request", "Busy", "align", "attribute", "merge", "request_timings", "requests_from_rows"]
+__all__ = ["Request", "Busy", "align", "attribute", "merge", "request_timings", "requests_from_rows"]  # merge, request_timings re-exported

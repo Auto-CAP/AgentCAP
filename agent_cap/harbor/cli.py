@@ -93,7 +93,7 @@ def _add_job_args(p: argparse.ArgumentParser) -> None:
     prof.add_argument("--profile-traces", help="directory the engine writes traces to, if this machine can read it: "
                                                "kernels are attributed to tasks right after the run")
 
-    em = p.add_argument_group("engine metrics (self-hosted vLLM; docs/metrics.md section 6)")
+    em = p.add_argument_group("engine metrics for multi-agent metrics (self-hosted vLLM; docs/metrics.md section 5)")
     em.add_argument("--engine-metrics", action="store_true",
                     help="sample the engine's /metrics during the run (KV-cache usage, preemptions, prefix-cache "
                          "hits, FLOPs) into <export dir>/engine_metrics.jsonl")
@@ -263,8 +263,7 @@ def _engine_sampler(args: argparse.Namespace, out_dir: Path):
     """Start sampling the engine's /metrics for --engine-metrics (None otherwise)."""
     if not getattr(args, "engine_metrics", False):
         return None
-    from agent_cap.profiling.engine import engine_root
-    from agent_cap.profiling.engine_metrics import EngineSampler
+    from agent_cap.metrics.engine import EngineSampler, engine_root
 
     url = args.engine_metrics_url or args.profile_url or (engine_root(args.base_url) if args.base_url else None)
     if not url:

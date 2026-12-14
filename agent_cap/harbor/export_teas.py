@@ -205,6 +205,11 @@ def trial_row(trial_dir: Path, *, pass_threshold: float = 1.0) -> Dict[str, Any]
     window = _load_json(trial_dir / "agent" / KERNEL_WINDOW_FILENAME)
     if isinstance(window, dict):  # kernel-profiling window of this trial (agent_cap.profiling)
         row.setdefault("agentcard", {})["kernel_window"] = window
+    ex = result.get("agent_execution") or {}
+    start, end = _parse_time(ex.get("started_at")), _parse_time(ex.get("finished_at"))
+    if start and end:  # when the agent ran (GPU time for agent_cap.metrics excludes builds and the verifier)
+        row.setdefault("agentcard", {})["agent_execution"] = {
+            "started_ms": round(start.timestamp() * 1000.0, 1), "finished_ms": round(end.timestamp() * 1000.0, 1)}
 
     rewards = _rewards(result)
     grade = _load_json(trial_dir / "verifier" / "grade.json")

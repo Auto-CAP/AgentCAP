@@ -170,40 +170,33 @@ An agent can download a reference implementation from PyPI instead of writing
 one; scan trajectories before reporting NL2Repo results
 ([docs/harbor.md](docs/harbor.md#nl2repo)).
 
-### 9. Kernel-level profiling (optional)
+### 9. Multi-agent metrics: is the team memory-bound?
 
-For a self-hosted engine, AgentCAP can record the GPU kernels behind each task
-and split them by role and by prefill/decode. Start vLLM with a profiler:
-
-```bash
-python -m agent_cap.profiling wrap --backend torch --out traces -- \
-  vllm serve Qwen/Qwen3.8-27B-FP8 --port 30000 --language-model-only \
-  --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
-```
-
-Then add `--profile-kernels` to any run above. Each task becomes one profiling
-window on the engine:
+On a self-hosted engine, an agent team's GPU is mostly idle while agents wait
+for tools, but their KV cache has to stay resident. AgentCAP tests whether that
+memory, not compute, limits how many tasks a GPU serves. Add `--engine-metrics`
+to any run above to record the engine's `/metrics` (KV-cache usage,
+preemptions, prefix-cache hits, FLOPs) during the run. Then compare the team
+with the single agent on the same tasks:
 
 ```bash
-python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --task-names math-verify \
-  --strategy plan-execute --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1 \
-  --profile-kernels torch --profile-traces traces
+python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
+  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 1
 ```
 
-Each row in `results.jsonl` then has `agentcard.kernels`:
+The full test runs both at increasing concurrency, and reports where throughput
+stops growing and what is full there:
 
-* how long the GPU computed for the task, and how long it sat idle;
-* GPU time by kind of kernel (GEMM, attention, communication, ...);
-* GPU time per role, split into prefill and decode.
+```bash
+MODEL=Qwen/Qwen3.8-27B-FP8 GPUS=1 TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 16" \
+  bash scripts/sweep_concurrency.sh
+```
 
-`kernels_summary.json` has the job totals and the top kernels. Every number is
-defined in [docs/metrics.md §5](docs/metrics.md#5-gpu-kernel-level-profiling).
-To test whether a self-hosted agent team is memory-bound (KV cache, not compute,
-limits tasks per GPU), run `scripts/sweep_concurrency.sh` (single agent and team
-at increasing concurrency, with the engine's `/metrics` sampled); see
-[docs/metrics.md §6](docs/metrics.md#6-is-a-self-hosted-agent-team-memory-bound). `--backend nsys` uses Nsight
-Systems instead, with lower overhead. Profiled runs are slower, so take latency
-numbers from a separate run without profiling. Details and caveats:
+The sweep prints a verdict per configuration (memory-bound, compute-bound, or
+bound elsewhere) and draws four figures: throughput; KV usage against MFU; KV
+held per role; GPU-hours per solved task. The claim, the evidence, every metric
+and the references are in [docs/metrics.md §5](docs/metrics.md#5-multi-agent-metrics).
+Kernel-level profiling (`python -m agent_cap.profiling`) is deferred; see
 [docs/profiling.md](docs/profiling.md).
 
 ### IMO-AnswerBench on Harbor
@@ -351,7 +344,7 @@ python -m agent_cap.agents --mock --strategy plan-execute --task "compute 1+1"
 | [docs/agents/protocols.md](docs/agents/protocols.md) | LLM protocols (openai default, harmony opt-in, mock) |
 | [docs/agents/serving.md](docs/agents/serving.md) | vLLM / sglang launch flags per model family |
 | [docs/agents/extending.md](docs/agents/extending.md) | Recipes for custom strategies, protocols, tools, evaluators |
-| [docs/profiling.md](docs/profiling.md) | Kernel-level profiling: GPU kernels per task, role, request, prefill/decode (vLLM torch profiler / Nsight Systems) |
+| [docs/profiling.md](docs/profiling.md) | Kernel-level profiling (deferred): GPU kernels per task, role, request, prefill/decode |
 | [docs/metrics.md](docs/metrics.md) | Complete reference table of benchmark, TEAS, and GPU kernel profiling metrics |
 | [docs/harbor.md](docs/harbor.md) | Any harness on Harbor (CAPAgent, DeepSeek Harness, Codex, Claude Code, ...): one set of flags, metering proxy, IMO-AnswerBench and NL2Repo, TEAS export |
 
