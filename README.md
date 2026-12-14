@@ -191,11 +191,12 @@ python -m agent_cap.harbor run --benchmark nl2repo --dataset datasets/nl2repo --
 
 Each row in `results.jsonl` then has `agentcard.kernels`:
 
-* GPU busy and idle time;
-* kernel time by category (GEMM, attention, communication, ...);
-* the same per role, split into prefill and decode.
+* how long the GPU computed for the task, and how long it sat idle;
+* GPU time by kind of kernel (GEMM, attention, communication, ...);
+* GPU time per role, split into prefill and decode.
 
-`kernels_summary.json` lists the top kernels. `--backend nsys` uses Nsight
+`kernels_summary.json` has the job totals and the top kernels. Every number is
+defined in [docs/profiling.md#metrics](docs/profiling.md#metrics). `--backend nsys` uses Nsight
 Systems instead, with lower overhead. Profiled runs are slower, so take latency
 numbers from a separate run without profiling. Details and caveats:
 [docs/profiling.md](docs/profiling.md).

@@ -158,6 +158,16 @@ def test_meter_times_with_harness_roles(tmp_path):
     assert (lead["gpu_prefill_s"], worker["gpu_kernel_s"]) == (0.003, 0.03)  # written to DSH's own entries
 
 
+def test_unstreamed_requests_count_as_unknown_phase(tmp_path):
+    row = {"task_id": "t", "turn_stats": [{"role": "agent", "start_ms": S0_MS, "latency_s": 0.1, "ttft_s": 0.0}]}
+    kernels = request_kernels(S0, 10 * MS, S0 + 100 * MS)
+    attribute([row], [read_nsys_sqlite(write_nsys_sqlite(tmp_path / "u.sqlite", kernels, S0))])
+    k = row["agentcard"]["kernels"]
+    role = k["by_role"]["agent"]
+    assert k["by_phase"] == {"unknown": 0.03} and role["unknown_s"] == 0.03
+    assert role["prefill_s"] + role["decode_s"] + role["unknown_s"] == role["kernel_time_s"]
+
+
 def test_unprofiled_rows_get_no_block_and_models_filter(tmp_path):
     row, kernels = plan_execute_row()
     later = {"task_id": "other", "turn_stats": [{"role": "agent", "start_ms": S0_MS + 3_600_000, "latency_s": 1.0}]}

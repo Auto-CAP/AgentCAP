@@ -387,13 +387,16 @@ def attribute(
 
 
 def _role_out(v: Mapping[str, Any]) -> Dict[str, Any]:
-    return {
+    out = {
         "requests": v["requests"],
         "kernel_time_s": _s(v["kernel"]),
         "prefill_s": _s(v["phase"].get("prefill", 0.0)),
         "decode_s": _s(v["phase"].get("decode", 0.0)),
-        "by_category": _cats(v["cats"]),
     }
+    if v["phase"].get("unknown", 0.0) > 0:  # requests without a first-token time (not streamed)
+        out["unknown_s"] = _s(v["phase"]["unknown"])
+    out["by_category"] = _cats(v["cats"])
+    return out
 
 
 __all__ = ["Request", "Busy", "align", "attribute", "merge", "request_timings", "requests_from_rows"]
