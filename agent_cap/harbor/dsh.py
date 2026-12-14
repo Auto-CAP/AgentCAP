@@ -387,7 +387,8 @@ class DSHAgent(BaseAgent):
         from harbor.agents.installed.node_install import nvm_node_install_snippet
 
         probe = await self._sh(environment, "node --version 2>/dev/null || true", timeout=60)
-        version = (probe.stdout or "").strip().lstrip("v")
+        probe_lines = [ln.strip() for ln in (probe.stdout or "").splitlines() if ln.strip()]
+        version = (probe_lines[-1] if probe_lines else "").lstrip("v")
         major = int(version.split(".")[0]) if version[:1].isdigit() else 0
         if major < 22:
             res = await self._sh(
@@ -403,7 +404,8 @@ class DSHAgent(BaseAgent):
         bin_path = f"{self.install_dir}/node_modules/.bin/dsh"
         path_env = self._path_env()
         current = await self._sh(environment, f"{bin_path} --version 2>/dev/null || true", timeout=120, env=path_env)
-        if (current.stdout or "").strip() != self.dsh_version:
+        cur_lines = [ln.strip() for ln in (current.stdout or "").splitlines() if ln.strip()]
+        if (cur_lines[-1] if cur_lines else "") != self.dsh_version:
             pkg = shlex.quote(f"@deepseek-ai/dsh@{self.dsh_version}")
             res = await self._sh(
                 environment,

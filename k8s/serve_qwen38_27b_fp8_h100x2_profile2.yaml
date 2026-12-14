@@ -1,0 +1,103 @@
+# Second 2x H100 profiled vLLM replica (TP=2, NodePort) for sharded data-parallel benchmarking.
+# Traces flush to llm-cache-pvc:/workspace/traces/qwen38_27b_fp8_r2.
+#
+#   kubectl -n eidf230ns create -f k8s/serve_qwen38_27b_fp8_h100x2_profile2.yaml
+#   bash k8s/port_forward_llm.sh vllm-qwen38-27b-fp8-h100-prof2 30001
+#
+# Stop (frees the 2 GPUs):
+#   kubectl -n eidf230ns delete job -l app=vllm-qwen38-27b-fp8-h100-prof2
+#   kubectl -n eidf230ns delete svc vllm-qwen38-27b-fp8-h100-prof2
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: vllm-qwen38-27b-fp8-h100-prof2-
+  namespace: eidf230ns
+  labels:
+    app: vllm-qwen38-27b-fp8-h100-prof2
+    kueue.x-k8s.io/queue-name: eidf230ns-user-queue
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels:
+        app: vllm-qwen38-27b-fp8-h100-prof2
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+      securityContext:
+        fsGroup: 2000
+        fsGroupChangePolicy: OnRootMismatch
+      volumes:
+        - name: llm-cache
+          persistentVolumeClaim:
+            claimName: llm-cache-pvc
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Gi
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:nightly
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              nvidia-smi -L
+              vllm --version || true
+              TRACE_DIR="/workspace/traces/qwen38_27b_fp8_r2"
+              mkdir -p "$TRACE_DIR"
+              exec vllm serve Qwen/Qwen3.8-27B-FP8 \
+                --served-model-name Qwen/Qwen3.8-27B-FP8 \
+                --host 0.0.0.0 --port 8000 \
+                --tensor-parallel-size 2 \
+                --language-model-only \
+                --max-model-len 262144 \
+                --max-num-seqs 64 \
+                --gpu-memory-utilization 0.90 \
+                --enable-auto-tool-choice \
+                --tool-call-parser qwen3_coder \
+                --reasoning-parser qwen3 \
+                --enable-prompt-tokens-details \
+                --profiler-config "{\"profiler\": \"torch\", \"torch_profiler_dir\": \"${TRACE_DIR}\", \"torch_profiler_activities\": [\"CUDA\"], \"ignore_frontend\": true, \"torch_profiler_with_stack\": false, \"torch_profiler_dump_cuda_time_total\": false}"
+          ports:
+            - containerPort: 8000
+          env:
+            - name: VLLM_ENGINE_READY_TIMEOUT_S
+              value: "1800"
+            - name: HF_HOME
+              value: /workspace/hf_cache
+            - name: VLLM_CACHE_ROOT
+              value: /workspace/vllm-cache
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /workspace/flashinfer-cache
+            - name: TRITON_CACHE_DIR
+              value: /workspace/triton-cache
+          resources:
+            requests:
+              cpu: "16"
+              memory: 128Gi
+            limits:
+              cpu: "16"
+              memory: 128Gi
+              nvidia.com/gpu: "2"
+          volumeMounts:
+            - name: llm-cache
+              mountPath: /workspace
+            - name: dshm
+              mountPath: /dev/shm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen38-27b-fp8-h100-prof2
+  namespace: eidf230ns
+spec:
+  selector:
+    app: vllm-qwen38-27b-fp8-h100-prof2
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: NodePort
