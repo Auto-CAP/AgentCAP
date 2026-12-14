@@ -168,6 +168,18 @@ def test_unstreamed_requests_count_as_unknown_phase(tmp_path):
     assert role["prefill_s"] + role["decode_s"] + role["unknown_s"] == role["kernel_time_s"]
 
 
+def test_pairing_tolerates_input_without_cached_tokens():
+    from agent_cap.profiling.attribute import request_timings
+
+    own = [{"role": "lead", "start_ms": 100.0, "input_tokens": 300, "cached_tokens": 700, "output_tokens": 9},
+           {"role": "worker1", "start_ms": 5000.0, "input_tokens": 1, "output_tokens": 4}]
+    meter = [{"role": "agent", "start_ms": 150.0, "input_tokens": 1000, "cached_tokens": 700, "output_tokens": 9},
+             {"role": "agent", "start_ms": 5300.0, "input_tokens": 999, "output_tokens": 4}]
+    pairs, source = request_timings({"turn_stats": own, "agentcard": {"meter": {"turn_stats": meter}}})
+    assert source == "meter-proxy"
+    assert [(t["start_ms"], target["role"]) for t, target in pairs] == [(150.0, "lead"), (5300.0, "worker1")]
+
+
 def test_unprofiled_rows_get_no_block_and_models_filter(tmp_path):
     row, kernels = plan_execute_row()
     later = {"task_id": "other", "turn_stats": [{"role": "agent", "start_ms": S0_MS + 3_600_000, "latency_s": 1.0}]}

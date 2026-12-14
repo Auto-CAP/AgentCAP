@@ -197,7 +197,10 @@ Each row in `results.jsonl` then has `agentcard.kernels`:
 * GPU time per role, split into prefill and decode.
 
 `kernels_summary.json` has the job totals and the top kernels. Every number is
-defined in [docs/metrics.md §5](docs/metrics.md#5-gpu-kernel-level-profiling). `--backend nsys` uses Nsight
+defined in [docs/metrics.md §5](docs/metrics.md#5-gpu-kernel-level-profiling).
+`python -m agent_cap.profiling insights --results <team>/results.jsonl --baseline <single>/results.jsonl`
+reports five multi-agent hardware metrics with their references
+([§6](docs/metrics.md#6-multi-agent-hardware-metrics)). `--backend nsys` uses Nsight
 Systems instead, with lower overhead. Profiled runs are slower, so take latency
 numbers from a separate run without profiling. Details and caveats:
 [docs/profiling.md](docs/profiling.md).

@@ -2,6 +2,7 @@
 
   wrap       run an engine command under the torch profiler or nsys
   attribute  add per-task kernel breakdowns to results.jsonl
+  insights   five multi-agent hardware metrics, optionally against a single-agent baseline
   start/stop open/close a profiling window by hand
 """
 
@@ -78,6 +79,21 @@ def cmd_attribute(args: argparse.Namespace) -> int:
     return 0 if result["traces"] else 1
 
 
+def cmd_insights(args: argparse.Namespace) -> int:
+    from agent_cap.profiling.insights import compare, format_report, job_from_results
+
+    job = job_from_results(Path(args.results), gpus=args.gpus, wall_time_s=args.wall_time_s)
+    base = cmp = None
+    if args.baseline:
+        base = job_from_results(Path(args.baseline), gpus=args.gpus, wall_time_s=args.baseline_wall_time_s)
+        cmp = compare(job, base)
+    print(format_report(job, base, cmp))
+    out = Path(args.out) if args.out else Path(args.results).parent / "insights.json"
+    out.write_text(json.dumps({"job": job, "baseline": base, "vs_baseline": cmp}, indent=1), encoding="utf-8")
+    print(f"insights: {out}")
+    return 0
+
+
 def cmd_wrap(args: argparse.Namespace) -> int:
     from agent_cap.profiling.launch import profiled_command
 
@@ -134,6 +150,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--search-ms", type=float, default=5000.0, help="clock-offset search range")
     p.add_argument("--nsys", default="nsys", help="nsys executable, to export .nsys-rep files")
     p.set_defaults(func=cmd_attribute)
+
+    p = sub.add_parser("insights", help="multi-agent hardware metrics for a job (docs/metrics.md section 6)")
+    p.add_argument("--results", required=True, help="results.jsonl of the job (e.g. a team)")
+    p.add_argument("--baseline", help="results.jsonl of the single-agent baseline on the same tasks")
+    p.add_argument("--gpus", type=int, help="GPUs serving the model (default: devices in kernels_summary.json)")
+    p.add_argument("--wall-time-s", type=float, help="job wall time (default: from the TEAS metrics file)")
+    p.add_argument("--baseline-wall-time-s", type=float, help="baseline job wall time (default: its TEAS metrics file)")
+    p.add_argument("--out", help="default: insights.json beside --results")
+    p.set_defaults(func=cmd_insights)
 
     for name in ("start", "stop"):
         p = sub.add_parser(name, help=f"{name} a profiling window")

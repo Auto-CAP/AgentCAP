@@ -9,6 +9,7 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 | `metrics_<dataset>_<ts>.json` | Job | TEASBench aggregate summary: latency/throughput (`performance`), tokens/requests/tools (`agentic`), pass-all accuracy (`quality`), and hardware metadata |
 | `results.jsonl` | Task | One JSON row per task: grading rewards, E2E latency, total and per-role token usage, per-request `turn_stats`, team spawn counts, and, when profiled, `agentcard.kernels` ([§5](#5-gpu-kernel-level-profiling)) |
 | `detailed-results_<dataset>_<ts>.jsonl` | Request | One JSON row per LLM request for TEASBench cost/latency analysis (prefill, decode, TPOT, throughput, tokens, tool calls) |
+| `insights.json` | Job | The five multi-agent hardware metrics, optionally against a single-agent baseline ([§6](#6-multi-agent-hardware-metrics)) |
 | `kernels_summary.json` | Job | GPU kernel profile of the whole job: total kernel time and how much of it was assigned to requests, splits by phase, kernel category and role, the top 15 kernels, and per-trace clock alignment ([§5](#5-gpu-kernel-level-profiling)) |
 | `metadata_<dataset>_<ts>.json` | Job | TEASBench run metadata (dataset, model, timestamps, config) |
 | `output-data_<dataset>_<ts>.jsonl` | Task | Per-task raw outputs and grading records for TEASBench |
@@ -499,3 +500,160 @@ Plan-execute on one GPU (illustrative numbers):
 | Stray GPU work | `outside_requests_s` | close to 0 | Another process used the GPU, or the window included other work |
 | First-token times | `by_phase.unknown` | absent | Some requests were not streamed; enable streaming to split prefill from decode |
 | Readable traces | `warnings` | empty | A trace file was skipped |
+
+---
+
+## 6. Multi-Agent Hardware Metrics
+
+Five metrics that connect what an agent team does to what the hardware has to
+provide. Each answers one provisioning question, is computed from the fields
+above, and follows a metric or finding from published work. Compute them for a
+job, and against the single-agent run on the same tasks:
+
+```bash
+python -m agent_cap.profiling insights --results results/harbor/<team job>/results.jsonl \
+  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 2
+```
+
+This prints the five metrics (and, with `--baseline`, the comparison) and writes
+`insights.json` beside `--results`. Job values are ratios of sums over tasks, so
+long tasks weigh more, as they do on the hardware.
+
+| # | Metric | Formula (AgentCAP fields) | Hardware question | References |
+|---|---|---|---|---|
+| 1 | GPU duty cycle | `Σ gpu_busy_s / Σ window_s` (task mode). Without traces: request duty `Σ requests_s / Σ e2e_latency_s` | How many agent tasks can share one GPU, and how long is KV cache held for nothing? | [1] [2] [3] [4] |
+| 2 | Prefix-cache hit rate, per role | `Σ cached_tokens / Σ input_tokens`; also input:output = `Σ input_tokens / Σ output_tokens` | How much prefill does the KV cache save, and how much KV memory is worth provisioning? | [5] [6] [7] |
+| 3 | Prefill share of GPU time, per role | `Σ by_role.prefill_s / Σ by_role.kernel_time_s` | Which GPU (compute-rich or bandwidth-rich) should serve each role? | [1] [8] [9] [15] |
+| 4 | GPU-hours per solved task, and team overhead | `wall time × GPUs / 3600 / passed tasks`; overhead = team GPU-hours per task / single-agent − 1 | Is the team's accuracy gain worth its hardware? | [10] [11] [12] |
+| 5 | Parallelism and shared-batch fraction | `Σ latency_s / Σ requests_s`; `Σ shared_s / Σ kernel_time_s` | Does the team give the engine bigger batches? | [13] [14] [15] |
+
+### 1. GPU duty cycle
+
+**Definition.** The share of a task's duration during which the GPU computed
+for it: `gpu_busy_s / window_s`, from per-task profiling windows (task mode).
+Without kernel traces, **request duty** (`requests_s / e2e_latency_s`, the share
+of the task with a model request in flight) is an upper bound computed from
+request times alone.
+
+**Why it matters.** An agent alternates model calls with tool calls. While a
+tool runs, the GPU has nothing to do for the task [1], and tool processing on
+the CPU can dominate end-to-end latency [2]. The request's KV cache either stays
+in GPU memory doing nothing or is dropped and recomputed afterwards: serving
+systems built for agents decide this per tool call [3] [4].
+
+**Reading it.** At duty cycle `d`, about `1/d` such tasks fit on one GPU
+before it is busy all the time. This ignores batching gains and the memory each
+task's KV cache needs. Parallel teammates fill each other's tool gaps, so a
+team's duty cycle should be higher than a single agent's.
+
+### 2. Prefix-cache hit rate, per role
+
+**Definition.** `cached_tokens / input_tokens`, where `input_tokens` counts the
+whole prompt, cached part included. vLLM reports cached tokens only when started
+with `--enable-prompt-tokens-details`. Reported with the input:output token
+ratio.
+
+**Why it matters.** An agent's context grows with every step while each output
+(usually a tool call) stays short. Manus reports an input:output ratio around
+100:1 and calls the KV-cache hit rate the single most important metric for a
+production agent, since it sets both latency and cost [5]. Reusing a shared
+prompt prefix skips its prefill [6]. In multi-agent workflows, a least-recently-used
+cache evicts an agent's KV cache just before that agent runs again [7].
+
+**Reading it.** Each agent of a team keeps its own context, so a team shares
+less prefix than one agent. A role with a low hit rate and a high input:output
+ratio re-reads its context on every call. That role benefits most from more KV
+memory (or a CPU-memory cache tier) and from a cache policy that knows the
+workflow [7].
+
+### 3. Prefill share of GPU time, per role
+
+**Definition.** `prefill_s / kernel_time_s` for each role: the part of the
+role's GPU time spent reading prompts rather than generating tokens. A share, so
+rolling-mode samples estimate it too.
+
+**Why it matters.** The two phases stress different hardware. Prefill is
+compute-bound and decode is memory-bandwidth-bound [8] [15]. Running them on
+separate, differently provisioned machines raises throughput at a given cost
+and power budget [8], and separating them meets latency targets with fewer GPUs
+[9]. Measurements of agents find decode dominating active GPU time [1],
+but this varies by role and task.
+
+**Reading it.** A prefill-heavy role (for example an executor reading long
+tool outputs) wants compute-dense GPUs. A decode-heavy role (for example a
+planner writing plans) can run on GPUs with less compute per memory bandwidth,
+which are often cheaper. Roles with very different shares are candidates for
+different hardware, or for prefill/decode disaggregation.
+
+### 4. GPU-hours per solved task, and team overhead
+
+**Definition.** Reserved GPU time divided by solved tasks:
+`job wall time × GPUs / 3600 / passed tasks`. In task mode,
+`Σ kernel_time_s / 3600 / passed tasks` gives the busy GPU-hours as well. For a
+team against the single-agent run on the same tasks and hardware:
+
+* accuracy difference;
+* GPU-hours per task, relative (`team / single − 1`, the coordination overhead);
+* tokens per task, relative.
+
+**Why it matters.** Accuracy without cost is misleading: agents should be
+compared on accuracy and cost together, keeping those on the Pareto frontier
+[10]. A study of multi-agent architectures measures coordination overhead as the
+relative increase in compute over a single-agent baseline, and finds the gains
+of coordination shrink once the single agent is already good [11]. Anthropic
+reports multi-agent systems using about 15 times the tokens of a chat
+interaction [12].
+
+**Reading it.** Plot accuracy against GPU-hours per task, one point per
+configuration (single agent, team of 2, team of 4, mixed deployments). A team is
+worth its hardware only if it moves the frontier. With `--concurrency` above 1,
+the job's wall time is shared by the tasks running together, so the per-task
+value already reflects that sharing.
+
+### 5. Parallelism and shared-batch fraction
+
+**Definition.**
+
+* **Parallelism:** `Σ latency_s / requests_s`, the average number of a task's
+  model requests in flight while any one is. A single agent is 1.0; teammates
+  working at the same time raise it.
+* **Shared-batch fraction:** `shared_s / kernel_time_s`, the share of GPU time
+  during which the engine ran kernels for more than one of the requests in
+  flight.
+
+**Why it matters.** Engines batch every in-flight request into each step
+[13] [14]. Decode is memory-bound [15]: a step reads the model's weights once
+however many requests it serves, so more requests per step means more tokens
+per GPU-second.
+
+**Reading it.** A team with parallelism well above 1 turns its extra tokens
+into larger batches, which partly pays for its overhead (metric 4). It also
+keeps several KV caches alive at once, which ties back to metric 2.
+
+### Which mode gives which metric
+
+| Metric | Task mode | Rolling mode | No traces |
+|---|---|---|---|
+| 1. GPU duty cycle | yes | no (request duty only) | request duty only |
+| 2. Prefix-cache hit rate | yes | yes | yes |
+| 3. Prefill share | yes | yes (estimate from samples) | no |
+| 4. GPU-hours per solved task | reserved and busy | reserved | reserved |
+| 5. Parallelism / shared-batch fraction | both | both (shared fraction from samples) | parallelism only |
+
+### References
+
+1. J. Kim, B. Shin, J. Chung, M. Rhu. *The Cost of Dynamic Reasoning: Demystifying AI Agents and Test-Time Scaling from an AI Infrastructure Perspective.* [arXiv:2506.04301](https://arxiv.org/abs/2506.04301), 2025.
+2. *Towards Understanding, Analyzing, and Optimizing Agentic AI Execution: A CPU-Centric Perspective* (first version: *A CPU-Centric Perspective on Agentic AI*). [arXiv:2511.00739](https://arxiv.org/abs/2511.00739), 2025.
+3. R. Abhyankar et al. *InferCept: Efficient Intercept Support for Augmented Large Language Model Inference.* ICML 2024.
+4. *Continuum: Efficient and Robust Multi-Turn LLM Agent Scheduling with KV Cache Time-to-Live.* [arXiv:2511.02230](https://arxiv.org/abs/2511.02230), 2025.
+5. Y. Ji. *Context Engineering for AI Agents: Lessons from Building Manus.* [Manus blog](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus), July 2025.
+6. L. Zheng et al. *SGLang: Efficient Execution of Structured Language Model Programs* (RadixAttention). NeurIPS 2024.
+7. *KVFlow: Efficient Prefix Caching for Accelerating LLM-Based Multi-Agent Workflows.* NeurIPS 2025, [arXiv:2507.07400](https://arxiv.org/abs/2507.07400).
+8. P. Patel et al. *Splitwise: Efficient Generative LLM Inference Using Phase Splitting.* ISCA 2024, [arXiv:2311.18677](https://arxiv.org/abs/2311.18677).
+9. Y. Zhong et al. *DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving.* OSDI 2024.
+10. S. Kapoor, B. Stroebl, Z. S. Siegel, N. Nadgir, A. Narayanan. *AI Agents That Matter.* TMLR 2025, [arXiv:2407.01502](https://arxiv.org/abs/2407.01502).
+11. Kim et al. (Google). *Towards a Science of Scaling Agent Systems.* [arXiv:2512.08296](https://arxiv.org/abs/2512.08296), 2025.
+12. Anthropic. *How we built our multi-agent research system.* [Engineering blog](https://www.anthropic.com/engineering/multi-agent-research-system), June 2025.
+13. G.-I. Yu et al. *Orca: A Distributed Serving System for Transformer-Based Generative Models.* OSDI 2022.
+14. W. Kwon et al. *Efficient Memory Management for Large Language Model Serving with PagedAttention.* SOSP 2023.
+15. S. Williams, A. Waterman, D. Patterson. *Roofline: An Insightful Visual Performance Model for Multicore Architectures.* Communications of the ACM, 2009.

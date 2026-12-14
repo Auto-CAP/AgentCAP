@@ -69,8 +69,9 @@ def request_timings(row: Mapping[str, Any]) -> Tuple[List[Tuple[Dict[str, Any], 
     times them on the host, next to the engine, while a harness's own logs can be
     coarse (DSH logs whole milliseconds and often no first-token time). Each
     proxy record is then paired with the harness's entry for the same request
-    (same input/output tokens, nearest start), which keeps the harness's role
-    and receives the GPU times.
+    (same output tokens and the same input tokens, with or without the cached
+    ones; else the same output tokens and a start within 1 s; nearest start
+    wins), which keeps the harness's role and receives the GPU times.
     """
     own = [st for st in (row.get("turn_stats") or []) if isinstance(st, dict)]
     meter = (((row.get("agentcard") or {}).get("meter") or {}).get("turn_stats")) or []
@@ -79,16 +80,28 @@ def request_timings(row: Mapping[str, Any]) -> Tuple[List[Tuple[Dict[str, Any], 
     unused = list(own)
     pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     for rec in sorted((m for m in meter if isinstance(m, dict)), key=lambda m: float(m.get("start_ms") or 0)):
-        key = (rec.get("input_tokens"), rec.get("output_tokens"))
-        same = [st for st in unused if (st.get("input_tokens"), st.get("output_tokens")) == key]
+        t = float(rec.get("start_ms") or 0)
+        same = [st for st in unused if _same_tokens(st, rec)]
+        if not same:  # token counts disagree (another usage convention): same output, started within 1 s
+            same = [st for st in unused if st.get("output_tokens") == rec.get("output_tokens")
+                    and abs(float(st.get("start_ms") or 0) - t) <= 1000]
         if same:
-            t = float(rec.get("start_ms") or 0)
             match = min(same, key=lambda st: abs(float(st.get("start_ms") or 0) - t))
             unused.remove(match)
             pairs.append((rec, match))
         else:
             pairs.append((rec, rec))
     return pairs, "meter-proxy"
+
+
+def _same_tokens(own: Mapping[str, Any], rec: Mapping[str, Any]) -> bool:
+    """Same request by token counts. The proxy's input includes cached tokens (OpenAI usage);
+    a harness may count its input without them."""
+    if own.get("output_tokens") != rec.get("output_tokens"):
+        return False
+    mine, theirs = int(own.get("input_tokens") or 0), int(rec.get("input_tokens") or 0)
+    return mine in (theirs, theirs - int(rec.get("cached_tokens") or 0)) or \
+        mine + int(own.get("cached_tokens") or 0) == theirs
 
 
 def requests_from_rows(rows: Sequence[Mapping[str, Any]], models: Optional[Iterable[str]] = None) -> List[Request]:
