@@ -164,7 +164,7 @@ One block per task that overlaps the traces in time.
 | `backend` | | `torch` or `nsys`: which traces the numbers come from. |
 | `request_timing` | | Where request times came from. `turn_stats`: the row's own times (CAPAgent, or the metering proxy for Harbor's agents). `meter-proxy`: the proxy's times, paired with the harness's own entries (DSH with `--meter`). |
 
-How they add up:
+How they add up (why: [Derivation](#derivation-how-each-number-is-computed)):
 
 * `by_phase.prefill + by_phase.decode + by_phase.unknown = kernel_time_s`
 * the values in `by_category` add up to `kernel_time_s`
@@ -227,6 +227,199 @@ The profiling window the trial opened:
 | `warnings` | | Trace files that could not be read |
 
 `kernel_time_s = attributed_s + outside_requests_s + outside_windows_s`.
+
+### Derivation: how each number is computed
+
+This section gives the formulas behind every field above (as implemented in
+`agent_cap/profiling/attribute.py`) and shows why the totals add up.
+
+#### Notation
+
+| Symbol | Meaning |
+|---|---|
+| $k$ | A kernel. $s_k$, $e_k$: its start and end, after clock alignment. $\tau_k = e_k - s_k$: its duration. $m_k = (s_k + e_k)/2$: its midpoint. $c_k$: its category. |
+| $r$ | A model request. $a_r$: its start (`start_ms`). $b_r = a_r + \text{latency}_r$: its end. $f_r = a_r + \text{ttft}_r$: its first token (undefined if the request has no TTFT). $\rho_r$: its role. |
+| $R_i$ | The requests of task $i$. |
+| $W_i = [w_i^-, w_i^+]$ | Task $i$'s window. |
+| $A(t)$ | The requests in flight at time $t$, from all tasks: $A(t) = \{ r : a_r \le t \le b_r \}$. |
+| $n_k$ | How many requests were in flight at kernel $k$'s midpoint: $n_k = \lvert A(m_k) \rvert$. |
+| $v_k$ | How many task windows contain $m_k$. |
+| $\lVert X \rVert$ | Total length of a set of time intervals $X$, overlaps counted once. |
+
+#### Step 1: assign each kernel to requests and a phase
+
+A kernel's time goes to the requests in flight at its midpoint, in equal parts:
+
+```math
+x_{k,r} =
+\begin{cases}
+\tau_k / n_k & \text{if } r \in A(m_k) \\
+0 & \text{otherwise}
+\end{cases}
+\qquad\Rightarrow\qquad
+\sum_r x_{k,r} = \tau_k \quad \text{whenever } n_k \ge 1
+```
+
+Its phase, for request $r$:
+
+```math
+\varphi(k, r) =
+\begin{cases}
+\text{unknown} & \text{if } r \text{ has no first-token time} \\
+\text{prefill} & \text{if } m_k < f_r \\
+\text{decode} & \text{if } m_k \ge f_r
+\end{cases}
+```
+
+#### Step 2: per request (`turn_stats[*]`)
+
+```math
+\begin{aligned}
+\texttt{gpu\_kernel\_s}(r) &= G_r = \sum_k x_{k,r} \\
+\texttt{gpu\_prefill\_s}(r) &= \sum_{k:\ \varphi(k,r) = \text{prefill}} x_{k,r} \\
+\texttt{gpu\_decode\_s}(r) &= \sum_{k:\ \varphi(k,r) = \text{decode}} x_{k,r}
+\end{aligned}
+```
+
+#### Step 3: per task $i$ (`agentcard.kernels`)
+
+GPU-seconds, built from the per-request numbers:
+
+```math
+\begin{aligned}
+\texttt{kernel\_time\_s} &= T_i = \sum_{r \in R_i} G_r \\
+\texttt{by\_phase}[p] &= \sum_{r \in R_i} \ \sum_{k:\ \varphi(k,r) = p} x_{k,r} \\
+\texttt{by\_category}[c] &= \sum_{r \in R_i} \ \sum_{k:\ c_k = c} x_{k,r} \\
+\texttt{by\_role}[\rho].\texttt{kernel\_time\_s} &= \sum_{r \in R_i,\ \rho_r = \rho} G_r \\
+\texttt{shared\_s} &= \sum_{r \in R_i} \ \sum_{k:\ n_k \ge 2} x_{k,r} \\
+\texttt{outside\_requests\_s} &= \sum_{k:\ n_k = 0,\ m_k \in W_i} \tau_k / v_k
+\end{aligned}
+```
+
+Wall-clock seconds, from the union of all kernel intervals
+$B = \bigcup_k [s_k, e_k]$ (all GPUs together):
+
+```math
+\begin{aligned}
+\texttt{window\_s} &= w_i^+ - w_i^- \\
+\texttt{gpu\_busy\_s} &= \lVert B \cap W_i \rVert \\
+\texttt{gpu\_idle\_s} &= \texttt{window\_s} - \texttt{gpu\_busy\_s} \\
+\texttt{requests\_s} &= \Big\lVert \bigcup_{r \in R_i} [a_r, b_r] \Big\rVert
+\end{aligned}
+```
+
+#### Step 4: per job (`kernels_summary.json`)
+
+Every kernel counts here, assigned or not:
+
+```math
+\begin{aligned}
+\texttt{kernel\_time\_s} &= \sum_k \tau_k \\
+\texttt{attributed\_s} &= \sum_{k:\ n_k \ge 1} \tau_k \\
+\texttt{shared\_s} &= \sum_{k:\ n_k \ge 2} \tau_k \\
+\texttt{outside\_requests\_s} &= \sum_{k:\ n_k = 0,\ v_k \ge 1} \tau_k \\
+\texttt{outside\_windows\_s} &= \sum_{k:\ n_k = 0,\ v_k = 0} \tau_k \\
+\texttt{by\_category}[c] &= \sum_{k:\ c_k = c} \tau_k \\
+\texttt{top\_kernels[].share} &= \frac{\sum_{k \text{ with that name}} \tau_k}{\sum_k \tau_k}
+\end{aligned}
+```
+
+#### Why the totals add up
+
+1. **Phases, categories and roles each split the task's time exactly.** Every
+   $x_{k,r}$ has exactly one phase, every kernel exactly one category, and every
+   request exactly one role. Summing $G_r$ over phases, over categories, or over
+   roles therefore regroups the same terms, so each breakdown adds up to $T_i$.
+   For a role, $\texttt{prefill\_s} + \texttt{decode\_s} + \texttt{unknown\_s}$
+   equals its $\texttt{kernel\_time\_s}$ for the same reason.
+2. **No kernel time is lost or counted twice when it is split.** By Step 1,
+   $\sum_r x_{k,r} = \tau_k$. Every request belongs to exactly one task, so
+   $\sum_i T_i$ equals the job's `attributed_s`. Likewise, a kernel outside
+   requests is split over the $v_k$ windows that contain it, so the tasks'
+   `outside_requests_s` add up to the job's.
+3. **Each kernel lands in exactly one job bucket.** A kernel either had a
+   request in flight ($n_k \ge 1$), or none but lay in a task window
+   ($n_k = 0, v_k \ge 1$), or neither ($n_k = v_k = 0$). Hence:
+
+   ```math
+   \texttt{kernel\_time\_s} = \texttt{attributed\_s} + \texttt{outside\_requests\_s} + \texttt{outside\_windows\_s}
+   ```
+
+4. **Busy and idle add up to the window** by the definition of `gpu_idle_s`.
+5. **GPU-seconds against wall seconds.** On one GPU, kernels rarely overlap in
+   time, so the kernels inside $W_i$ satisfy
+   $\sum \tau_k \approx \lVert B \cap W_i \rVert$. In task mode only task $i$
+   runs during $W_i$, and those kernels are exactly the ones counted in $T_i$
+   or in `outside_requests_s`. This gives
+   $T_i + \texttt{outside\_requests\_s} \approx \texttt{gpu\_busy\_s}$. With
+   TP=N, every engine step runs the same kernels on N GPUs at the same time, so
+   the sum is about N times `gpu_busy_s`.
+
+#### A worked case
+
+One request: 100 ms long, TTFT 10 ms, nothing else in flight ($n_k = 1$).
+
+* **Prefill.** A 2 ms GEMM and a 1 ms attention kernel run 1 to 4 ms after the
+  start. Their midpoints are before 10 ms, so they are prefill: 3 GPU-ms.
+* **Decode.** One step every 5 ms from 11 ms on, while a step still fits before
+  98 ms: 18 steps. Each step is a 1 ms GEMM and a 0.5 ms norm, so decode is
+  $18 \times 1.5 = 27$ GPU-ms.
+* **Totals.** $G_r = 30$ GPU-ms. `by_category` is GEMM $2 + 18 = 20$,
+  attention 1, norm $18 \times 0.5 = 9$, which also adds up to 30.
+
+Now let a second request (another teammate) be in flight during one 1 ms
+kernel. Then $n_k = 2$: each request gets 0.5 GPU-ms, each task's `shared_s`
+grows by 0.5, and the job's `shared_s` by the full 1.
+
+#### Clock alignment
+
+Kernel times come from the engine's clock, request times from the client's. Each
+trace is shifted by an offset $\Delta$ before Step 1. Write $B_0$ for the trace's
+busy intervals before shifting, and $U = \bigcup_r [a_r, b_r]$ for all requests
+of all tasks. The fit of an offset is the fraction of kernel time that lands
+inside requests:
+
+```math
+F(\Delta) = \frac{\lVert (B_0 + \Delta) \cap U \rVert}{\lVert B_0 \rVert}
+```
+
+1. If the trace has an absolute clock and $F(0) \ge 0.98$, then $\Delta = 0$.
+2. Otherwise search $\Delta \in [-S, S]$, with $S = 5$ s (`--search-ms`). For a
+   trace with a relative clock, the search is centred on the offset that puts
+   the first kernel at the first request's start.
+   1. **Coarse grid.** Steps of $h = \max(1\,\text{ms},\ 2S/2000)$.
+   2. **Refine.** Around the best grid point, with steps of
+      $\max(0.05\,\text{ms},\ h/20)$.
+   3. **Plateau.** Kernels never fill a request completely, so a whole interval
+      $P$ of offsets reaches the same best fit. Find its edges by stepping
+      outwards by $h$ and then bisecting to 0.05 ms.
+3. Take the middle of that interval, $\Delta^* = (\min P + \max P)/2$. If
+   every kernel ran inside its own request, the true offset is somewhere in
+   $P$, and the middle is the choice whose worst-case error
+   ($\lvert P \rvert / 2$) is smallest. $\Delta^*$ is used if
+   $F(\Delta^*) > F(0) + 0.01$, or if the clock is relative; otherwise
+   $\Delta = 0$.
+
+The summary reports `offset_ms` $= \Delta$, `in_request_fraction` $= F(\Delta)$
+and `plateau_ms` $= [\min P, \max P]$.
+
+#### Rolling mode: what the samples estimate
+
+Let $S$ be the sampled kernels: those recorded during the rolling windows. The
+share of category $c$ in the samples is
+
+```math
+\hat p_c = \frac{\sum_{k \in S,\ c_k = c} \tau_k}{\sum_{k \in S} \tau_k}
+```
+
+It estimates the share over every kernel of the job,
+$p_c = \sum_{k:\ c_k = c} \tau_k \,/\, \sum_k \tau_k$, provided the sampled
+steps are representative. They are taken at fixed times (every 7 minutes),
+independent of what the tasks are doing. The same holds for phase and role
+shares.
+
+The absolute sums cover only a fraction of all engine steps, and that fraction
+is not recorded. They are therefore not estimates of the job's real GPU time.
 
 ### Kernel categories
 
