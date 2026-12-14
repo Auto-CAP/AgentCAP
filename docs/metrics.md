@@ -9,7 +9,9 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 | `metrics_<dataset>_<ts>.json` | Job | TEASBench aggregate summary: latency/throughput (`performance`), tokens/requests/tools (`agentic`), pass-all accuracy (`quality`), and hardware metadata |
 | `results.jsonl` | Task | One JSON row per task: grading rewards, E2E latency, total and per-role token usage, per-request `turn_stats`, team spawn counts, and, when profiled, `agentcard.kernels` ([§5](#5-gpu-kernel-level-profiling)) |
 | `detailed-results_<dataset>_<ts>.jsonl` | Request | One JSON row per LLM request for TEASBench cost/latency analysis (prefill, decode, TPOT, throughput, tokens, tool calls) |
-| `insights.json` | Job | The five multi-agent hardware metrics, optionally against a single-agent baseline ([§6](#6-multi-agent-hardware-metrics)) |
+| `engine_metrics.jsonl` | Run | vLLM `/metrics` samples taken during the run (`--engine-metrics`): KV-cache usage, running/waiting requests, preemptions, prefix-cache hits, FLOPs ([§6](#6-is-a-self-hosted-agent-team-memory-bound)) |
+| `insights.json` | Job | Evidence for the memory-bound claim: compute use, memory pressure, KV demand per task, GPU-hours per solved task, optionally against a single-agent baseline ([§6](#6-is-a-self-hosted-agent-team-memory-bound)) |
+| `sweep-<stamp>.csv`, `.verdict.json` | Sweep | One row per configuration and concurrency; saturation point and verdict per configuration (`scripts/sweep_concurrency.sh`) |
 | `kernels_summary.json` | Job | GPU kernel profile of the whole job: total kernel time and how much of it was assigned to requests, splits by phase, kernel category and role, the top 15 kernels, and per-trace clock alignment ([§5](#5-gpu-kernel-level-profiling)) |
 | `metadata_<dataset>_<ts>.json` | Job | TEASBench run metadata (dataset, model, timestamps, config) |
 | `output-data_<dataset>_<ts>.jsonl` | Task | Per-task raw outputs and grading records for TEASBench |
@@ -503,139 +505,136 @@ Plan-execute on one GPU (illustrative numbers):
 
 ---
 
-## 6. Multi-Agent Hardware Metrics
+## 6. Is a Self-Hosted Agent Team Memory-Bound?
 
-Five numbers that connect what an agent team does to what the hardware has to
-provide. They follow one story, told by recent work: each step is a published
-finding, the AgentCAP metric that measures it on your own workload, and the
-hardware decision it informs. The papers each measure one piece, on their own
-workloads. AgentCAP measures all five on the same tasks, for a single agent and
-for a team, per role and per phase, from the engine's own kernel traces.
+### The claim
 
-### The story
+**On a self-hosted engine, an agent team's GPU is mostly idle, yet how many
+tasks it can serve, and so the cost per solved task, is limited by the KV cache
+the agents need kept while they wait for tools. A team multiplies that need.**
+For agent teams, provision KV memory, not compute. A team is worth deploying
+only if its accuracy gain pays for the memory it holds.
 
-**1. An agent task keeps the GPU waiting.** An agent task is a session: many
-model calls with tool calls in between. Non-LLM components dominate latency in
-5 of 10 agentic applications [1]. For coding agents in containers, OS-level
-execution (tool calls, container and agent initialisation) takes 55-60% of
-end-to-end task latency [2]. Real coding-agent traces show long autonomous loops
-and heavy-tailed tool calls [3].
-*Measure:* **GPU duty cycle**, the share of the task during which the GPU
-computes for it. *Decision:* how many tasks to put on one GPU (about
-1 / duty cycle).
+Why this claim:
 
-**2. Waiting is not free: the KV cache is the scarce resource.** Coding-agent
-contexts are long and outputs short, with high but imperfect prefix-cache hit
-rates [3]; Manus reports an input:output ratio around 100:1 and calls the
-KV-cache hit rate the most important metric of a production agent [15]. Between
-two calls, the request's KV cache is either kept or dropped. Keeping suspended
-KV state can cut active-serving goodput by 41%; dropping it makes resuming
-nearly 10x slower [4]. Under a burst, sessions and the prefix cache can feed
-each other into metastable failure in prefill-decode disaggregated engines [5].
-*Measure:* **prefix-cache hit rate per role**, with the input:output token
-ratio. *Decision:* how much KV memory per GPU, whether to add a CPU-memory KV
-tier, and admission control.
+* **It is the hardware side of AgentCARD's main finding.** The executor reads
+  about 200 times more input tokens than the planner emits, because it re-reads
+  the growing tool transcript on every turn (Appendix B.3). On a self-hosted
+  GPU those tokens are KV cache that must stay resident between calls, or be
+  recomputed.
+* **Recent work shows the pieces separately, on other workloads:**
+  * agents spend most of their time outside the model [1] [2] [3];
+  * keeping a waiting agent's KV cache costs serving capacity, and dropping it
+    costs recomputation [4];
+  * cache pressure can collapse serving [5];
+  * capping the cache raises the energy per completed agent task [10];
+  * multi-agent workloads strain KV storage [6].
 
-**3. A team multiplies contexts, and can share them.** Every agent of a team
-keeps its own context, so a team holds several KV caches at once. Agents of one
-team share much of their context: sharing KV cache collectively across agents
-serves up to 2.7x more concurrent agents and cuts per-agent KV storage up to
-17.5x [6]. Batching teammates together only helps if they actually run at the
-same time. A two-week production trace of 11.7 million requests on over 10k GPUs
-found rare execution overlap among sibling requests [7].
-*Measure:* **parallelism** (how many of the task's requests are in flight at
-once) and the **shared-batch fraction** of GPU time. *Decision:* whether to put
-a team's agents on one engine, for shared prefixes and larger batches.
+  Nobody has shown the chain (idle compute, full memory, a team making it
+  worse) on the same tasks.
+* **It can fail.** If throughput stops growing because compute is saturated, or
+  while both memory and compute have room, the claim is wrong, and the sweep
+  says so.
 
-**4. Roles stress different hardware.** Prefill is compute-bound and decode is
-memory-bandwidth-bound [14] [16]. Running prefill on GDDR-based accelerators and
-decode on HBM-based GPUs gives up to 3.2x higher goodput and 4.8x higher goodput
-per dollar [8]. Whether splitting pays depends on prefill provisioning and decode
-memory bandwidth more than on the split itself [9], so the workload's phase mix
-has to be measured.
-*Measure:* **prefill share of GPU time per role**. *Decision:* which GPU serves
-which role. This is the mixed deployments of AgentCARD.
+### The test
 
-**5. Is the team worth its hardware?** At equal thinking-token budgets, single
-agents match or outperform multi-agent systems on multi-hop reasoning [10].
-Multi-agent performance depends on coordination, model capability and the task,
-and tool-heavy tasks appear to incur multi-agent overhead [11]. Cost has to be charged to
-successful outcomes, failures included: each failed attempt adds about the
-energy of a complete attempt, and the agentic-to-single-call ratio of energy per
-successful goal ranges from 0.04x to 51.21x [12]. Savings per token can reverse
-per completed task: with four agents whose requests fit in the cache, 4-bit
-weights use 10-25% less energy than 8-bit, yet in live runs energy per verified
-completion rises 49% [13].
-*Measure:* **GPU-hours per solved task**, and the team's overhead over the
-single agent on the same tasks. *Decision:* deploy the team only if it moves the
-accuracy-cost frontier [17].
-
-### The five metrics
-
-| # | Metric | Formula (AgentCAP fields) | Unit | Task mode | Rolling mode | No traces |
-|---|---|---|---|---|---|---|
-| 1 | GPU duty cycle | `Σ gpu_busy_s / Σ window_s`; request duty `Σ requests_s / Σ e2e_latency_s` | ratio | yes | request duty only | request duty only |
-| 2 | Prefix-cache hit rate, per role; input:output ratio | `Σ cached_tokens / Σ input_tokens`; `Σ input_tokens / Σ output_tokens` | ratio | yes | yes | yes |
-| 3 | Prefill share of GPU time, per role | `Σ by_role.prefill_s / Σ by_role.kernel_time_s` | ratio | yes | estimate from samples | no |
-| 4 | GPU-hours per solved task; team overhead | `wall time × GPUs / 3600 / passed tasks`; team GPU-hours per task / single − 1 | GPU-h | reserved and busy | reserved | reserved |
-| 5 | Parallelism; shared-batch fraction | `Σ latency_s / Σ requests_s`; `Σ shared_s / Σ kernel_time_s` | requests; ratio | both | both (shared fraction from samples) | parallelism only |
-
-Compute them for a team, against the single agent on the same tasks:
+Run the same tasks as a single agent and as a team, on the same engine, at
+increasing concurrency, and record the engine's `/metrics` during every run:
 
 ```bash
-python -m agent_cap.profiling insights --results results/harbor/<team job>/results.jsonl \
-  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 2
+MODEL=Qwen/Qwen3.8-27B-FP8 BASE_URL=http://localhost:30000/v1 GPUS=2 PEAK_TFLOPS=989 \
+TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 16" bash scripts/sweep_concurrency.sh
 ```
 
-This prints the five metrics, per role and against the baseline, and writes
-`insights.json` beside `--results`. Job values are ratios of sums over tasks,
-so long tasks weigh more, as they do on the hardware. `input_tokens` counts the
-whole prompt, cached part included. vLLM reports cached tokens only when started
-with `--enable-prompt-tokens-details`.
+Start vLLM with `--enable-prompt-tokens-details` (cached tokens) and, where the
+version has it, `--enable-mfu-metrics` (FLOPs). The script runs every
+configuration at every concurrency with `--engine-metrics`, then runs
+`python -m agent_cap.profiling sweep`. For one job, `python -m agent_cap.profiling insights --results <team>/results.jsonl --baseline <single>/results.jsonl`
+prints the evidence below. For runs started by other scripts,
+`python -m agent_cap.profiling sample --url <engine> --out <results dir>/engine_metrics.jsonl`
+records the engine metrics alongside.
 
-### Reading the numbers
+### The evidence
 
-1. **GPU duty cycle `d`.** About `1/d` such tasks fit on one GPU before it is
-   busy all the time. This ignores batching gains and KV memory, which steps 2
-   and 3 cover. Without traces, request duty is an upper bound.
-2. **Hit rate and input:output ratio.** A role with a low hit rate and a high
-   input:output ratio re-reads its context on every call. It gains most from
-   more KV memory and a cache that knows the workflow.
-3. **Parallelism.** A single agent is 1.0. If a team's parallelism stays near
-   1.0, its agents take turns, as in the production trace [7], and gain nothing
-   from batching. Well above 1.0, its extra tokens become larger batches, which
-   pays back part of its overhead.
-4. **Prefill share.** A prefill-heavy role (for example an executor reading long
-   tool outputs) wants compute-dense hardware. A decode-heavy role (for example a
-   planner writing plans) wants memory bandwidth, and can go where compute per
-   byte is cheaper. Roles far apart are candidates for different hardware.
-5. **GPU-hours per solved task.** Plot accuracy against GPU-hours per task, one
-   point per configuration: single agent, team of 2, team of 4, mixed
-   deployments. A configuration is worth its hardware only on the frontier.
-   With power measured, energy per solved task replaces GPU-hours, as [12]
-   recommends.
+| # | Evidence | Measured by | Supports the claim if | Refutes it if |
+|---|---|---|---|---|
+| 1 | Compute is idle | engine busy fraction, MFU; GPU duty cycle in task mode | MFU stays well below 50% at every concurrency | MFU approaches its practical peak (about 50% or more) |
+| 2 | Memory fills first | at the saturation point: KV-cache usage p95, preemptions per task; across concurrency: engine prefix-cache hit rate, recomputed prefill per solved task | throughput stops growing where KV usage reaches about 90% or preemptions start, while MFU is still low; hit rate falls and recomputed prefill rises with concurrency | throughput stops growing with KV usage well below 90% and no preemptions |
+| 3 | A team needs more KV | KV demand per task, its share held while waiting, per role; peak KV demand against the engine's KV capacity | the team's KV demand per task is higher, it saturates at a lower concurrency, and most of its demand is held while waiting | the team's KV demand per task is no higher than the single agent's |
+| C | Conclusion | GPU-hours per solved task against concurrency, single agent and team | the team's curve flattens earlier; the team is worth it only where its accuracy gain outweighs that [8] [9] [11] | |
+
+The sweep's verdict per configuration applies these rules at the **saturation
+point**, the lowest concurrency whose tasks per GPU-hour reach 90% of the best:
+
+* **memory-bound:** KV p95 ≥ 0.9 or preemptions, with MFU < 0.5;
+* **compute-bound:** MFU ≥ 0.5 without full memory;
+* **bound elsewhere:** neither;
+* **not saturated:** throughput still grows at the highest concurrency run.
+
+The thresholds are choices, printed with the numbers so they can be checked.
+
+**If the claim fails.**
+
+* **Bound elsewhere** points at the host: tools, sandbox CPU and memory. On the
+  host side, memory, not CPU, limits how many coding agents run at once [2].
+* **Compute-bound** means batching more requests per step is the lever, not
+  memory.
+
+Either outcome is worth reporting.
+
+### The metrics
+
+| Metric | Unit | Definition | Source |
+|---|---|---|---|
+| Request duty | ratio | Share of a task's duration with at least one of its model requests in flight (`requests_s / e2e_latency_s`, summed over tasks). An upper bound on the GPU duty cycle | `results.jsonl` |
+| GPU duty cycle | ratio | `gpu_busy_s / window_s` (task-mode kernel profiling, [§5](#5-gpu-kernel-level-profiling)) | `agentcard.kernels` |
+| Engine busy fraction | ratio | Share of engine samples with at least one request running | `engine_metrics.jsonl` |
+| MFU | ratio | Achieved FLOPs per GPU per second (`vllm:estimated_flops_per_gpu`) divided by the GPU's peak (`--peak-tflops`, e.g. 989 for H100 SXM dense BF16) | `engine_metrics.jsonl` |
+| KV-cache usage, mean and p95 | ratio | `vllm:kv_cache_usage_perc` over samples with a request running: the share of KV blocks held by running requests. Cached prefixes of waiting agents are evictable and do not count | `engine_metrics.jsonl` |
+| Time with KV cache ≥ 95% full | ratio | Share of those samples with usage ≥ 0.95 | `engine_metrics.jsonl` |
+| Preemptions per task | count | Increase of `vllm:num_preemptions` over the run, divided by tasks: requests pushed out of the batch for lack of KV memory | `engine_metrics.jsonl` |
+| Prefix-cache hit rate (engine) | ratio | Increase of `vllm:prefix_cache_hits` over that of `vllm:prefix_cache_queries`, in tokens | `engine_metrics.jsonl` |
+| Recomputed prefill per solved task | tokens | Prompt tokens processed minus those served from cache, divided by solved tasks: context the engine computed again | `engine_metrics.jsonl` |
+| KV demand per task | token-s (GB-s with `--kv-bytes-per-token`) | For each agent (role) of the task: its context after a request (input + output tokens) times the time until its next request starts; for its last request, the request's own duration. Summed over agents. This is what the task needs kept to avoid recomputation, not what vLLM allocated | `results.jsonl` |
+| KV demand held while waiting | ratio | The part of KV demand between a request's end and the agent's next request (tools, other agents) | `results.jsonl` |
+| Peak KV demand / capacity | ratio | Highest total KV demand of all tasks in flight at once, over the engine's KV capacity (`num_gpu_blocks × block_size` from `vllm:cache_config_info`), and the share of time above it | both |
+| Tasks, and solved tasks, per GPU-hour | 1/GPU-h | Tasks (solved tasks) divided by `job wall time × GPUs / 3600` | `results.jsonl`, TEAS metrics |
+| GPU-hours per solved task | GPU-h | The inverse, for solved tasks | `results.jsonl`, TEAS metrics |
+
+Notes:
+
+* **Comparable runs.** Use the same task set for every run. Optionally reset
+  the prefix cache between runs (`RESET_PREFIX_CACHE=1`, vLLM dev mode), so
+  that one run's cache does not help the next.
+* **Request times.** The proxy's request times are used for DSH, as in
+  [§5](#5-gpu-kernel-level-profiling).
+* **Kernel traces** are not needed for this claim. The GPU duty cycle from
+  task-mode profiling is an optional, exact form of evidence 1.
+
+### Appendix: two metrics outside the claim
+
+`insights.json` also reports two metrics that support a different claim (that
+roles need different hardware), not this one:
+
+* **Prefill share of GPU time per role** (`by_role.<role>.prefill_s / kernel_time_s`).
+  Prefill is compute-bound and decode memory-bandwidth-bound [12]. Serving them
+  on different memory technologies can raise goodput per dollar [13].
+* **Parallelism** (`Σ latency_s / Σ requests_s`) and **shared-batch fraction**
+  (`shared_s / kernel_time_s`). In production, sibling agent requests rarely
+  run at the same time [7].
 
 ### References
 
-Recent work (2026):
-
-1. C. Chang et al. *From LLM Inference to Agentic Workloads: Characterization and Implications for Serving Systems.* [arXiv:2608.15127](https://arxiv.org/abs/2608.15127), Aug 2026.
-2. Y. Zheng et al. *AgentCgroup: Understanding and Controlling OS Resources of AI Agents.* [arXiv:2602.09345](https://arxiv.org/abs/2602.09345), Feb 2026.
-3. K. Zhu et al. *TraceLab: Characterizing Coding Agent Workloads for LLM Serving.* [arXiv:2606.30560](https://arxiv.org/abs/2606.30560), Jun 2026.
-4. M. Choi, A. Joshi. *Adaptive KV Retention for LLM Agents at Human-Approval Timescales.* [arXiv:2608.30830](https://arxiv.org/abs/2608.30830), Aug 2026.
-5. C. Lu, B. Zhou, Y. Lin, D. Ustiugov. *When Cache Pressure Becomes a Trap: Metastability in Agent Serving.* [arXiv:2611.02543](https://arxiv.org/abs/2611.02543), Nov 2026.
-6. Z. Bian et al. *TokenDance: Scaling Multi-Agent LLM Serving via Collective KV Cache Sharing.* [arXiv:2604.03143](https://arxiv.org/abs/2604.03143), Apr 2026.
-7. Y. Zheng et al. *Semantics, Workflows, and Infrastructure: Understanding Agent Serving at Production Scale.* [arXiv:2609.34432](https://arxiv.org/abs/2609.34432), Sep 2026.
-8. Z. Wei et al. *HBM Is Not All You Need: Efficient Disaggregated LLM Serving across Memory-heterogeneous Accelerators.* [arXiv:2606.29986](https://arxiv.org/abs/2606.29986), Jun 2026.
-9. R. Hadidi. *Should You Split Decode? Disaggregation Across Future Models and Accelerators.* [arXiv:2611.08299](https://arxiv.org/abs/2611.08299), Nov 2026.
-10. D. Tran, D. Kiela. *Single-Agent LLMs Outperform Multi-Agent Systems on Multi-Hop Reasoning Under Equal Thinking Token Budgets.* [arXiv:2604.02460](https://arxiv.org/abs/2604.02460), Apr 2026.
-11. Y. Kim et al. *Towards a Science of Scaling Agent Systems.* [arXiv:2512.08296](https://arxiv.org/abs/2512.08296), Dec 2025 (v3 Apr 2026).
-12. D. Panigrahy et al. *Energy per Successful Goal: Goal-Level Energy Accounting for Agentic AI Systems.* [arXiv:2605.22883](https://arxiv.org/abs/2605.22883), May 2026.
-13. S. Abkin et al. *Understanding the Energy Cost of Quantized Agents on Shared GPUs.* [arXiv:2610.41672](https://arxiv.org/abs/2610.41672), Oct 2026.
-
-Background:
-
-14. P. Patel et al. *Splitwise: Efficient Generative LLM Inference Using Phase Splitting.* ISCA 2024, [arXiv:2311.18677](https://arxiv.org/abs/2311.18677).
-15. Y. Ji. *Context Engineering for AI Agents: Lessons from Building Manus.* [Manus blog](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus), July 2025.
-16. S. Williams, A. Waterman, D. Patterson. *Roofline: An Insightful Visual Performance Model for Multicore Architectures.* Communications of the ACM, 2009.
-17. S. Kapoor, B. Stroebl, Z. S. Siegel, N. Nadgir, A. Narayanan. *AI Agents That Matter.* TMLR 2025, [arXiv:2407.01502](https://arxiv.org/abs/2407.01502).
+1. C. Chang et al. *From LLM Inference to Agentic Workloads: Characterization and Implications for Serving Systems.* [arXiv:2608.15127](https://arxiv.org/abs/2608.15127), Aug 2026. Non-LLM components dominate latency in 5 of 10 agentic applications.
+2. Y. Zheng et al. *AgentCgroup: Understanding and Controlling OS Resources of AI Agents.* [arXiv:2602.09345](https://arxiv.org/abs/2602.09345), Feb 2026. OS-level execution takes 55-60% of coding-agent task latency; memory, not CPU, is the concurrency bottleneck on the host.
+3. K. Zhu et al. *TraceLab: Characterizing Coding Agent Workloads for LLM Serving.* [arXiv:2606.30560](https://arxiv.org/abs/2606.30560), Jun 2026. Long autonomous loops, long contexts with short outputs, high but imperfect prefix-cache hit rates.
+4. M. Choi, A. Joshi. *Adaptive KV Retention for LLM Agents at Human-Approval Timescales.* [arXiv:2608.30830](https://arxiv.org/abs/2608.30830), Aug 2026. Keeping suspended KV state can cut active-serving goodput by 41%; evicting it makes resuming nearly 10x slower.
+5. C. Lu, B. Zhou, Y. Lin, D. Ustiugov. *When Cache Pressure Becomes a Trap: Metastability in Agent Serving.* [arXiv:2611.02543](https://arxiv.org/abs/2611.02543), Nov 2026. Surges can trigger metastable failure in prefill-decode disaggregated engines.
+6. Z. Bian et al. *TokenDance: Scaling Multi-Agent LLM Serving via Collective KV Cache Sharing.* [arXiv:2604.03143](https://arxiv.org/abs/2604.03143), Apr 2026. Sharing KV across agents serves up to 2.7x more concurrent agents and cuts per-agent KV storage up to 17.5x.
+7. Y. Zheng et al. *Semantics, Workflows, and Infrastructure: Understanding Agent Serving at Production Scale.* [arXiv:2609.34432](https://arxiv.org/abs/2609.34432), Sep 2026. 11.7 million requests on over 10k GPUs; rare execution overlap among sibling requests.
+8. D. Tran, D. Kiela. *Single-Agent LLMs Outperform Multi-Agent Systems on Multi-Hop Reasoning Under Equal Thinking Token Budgets.* [arXiv:2604.02460](https://arxiv.org/abs/2604.02460), Apr 2026.
+9. D. Panigrahy et al. *Energy per Successful Goal: Goal-Level Energy Accounting for Agentic AI Systems.* [arXiv:2605.22883](https://arxiv.org/abs/2605.22883), May 2026. Charge every attempt to its goal; failed attempts cost about a full attempt each.
+10. S. Abkin et al. *Understanding the Energy Cost of Quantized Agents on Shared GPUs.* [arXiv:2610.41672](https://arxiv.org/abs/2610.41672), Oct 2026. Capping the cache raises energy per verified completion by 34% with 16 agents.
+11. S. Kapoor, B. Stroebl, Z. S. Siegel, N. Nadgir, A. Narayanan. *AI Agents That Matter.* TMLR 2025, [arXiv:2407.01502](https://arxiv.org/abs/2407.01502). Report accuracy together with cost.
+12. P. Patel et al. *Splitwise: Efficient Generative LLM Inference Using Phase Splitting.* ISCA 2024, [arXiv:2311.18677](https://arxiv.org/abs/2311.18677).
+13. Z. Wei et al. *HBM Is Not All You Need: Efficient Disaggregated LLM Serving across Memory-heterogeneous Accelerators.* [arXiv:2606.29986](https://arxiv.org/abs/2606.29986), Jun 2026.

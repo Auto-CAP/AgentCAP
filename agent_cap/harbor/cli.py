@@ -93,6 +93,13 @@ def _add_job_args(p: argparse.ArgumentParser) -> None:
     prof.add_argument("--profile-traces", help="directory the engine writes traces to, if this machine can read it: "
                                                "kernels are attributed to tasks right after the run")
 
+    em = p.add_argument_group("engine metrics (self-hosted vLLM; docs/metrics.md section 6)")
+    em.add_argument("--engine-metrics", action="store_true",
+                    help="sample the engine's /metrics during the run (KV-cache usage, preemptions, prefix-cache "
+                         "hits, FLOPs) into <export dir>/engine_metrics.jsonl")
+    em.add_argument("--engine-metrics-url", help="engine root (default: --profile-url, else --base-url without /v1)")
+    em.add_argument("--engine-metrics-interval", type=float, default=2.0, help="seconds between samples")
+
     run = p.add_argument_group("Harbor job")
     run.add_argument("--env", default="docker", help="Harbor environment type (docker, modal, ...)")
     run.add_argument("--env-import-path", help="custom Harbor environment class (module:Class)")
@@ -252,6 +259,22 @@ def _profile_config(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     return config
 
 
+def _engine_sampler(args: argparse.Namespace, out_dir: Path):
+    """Start sampling the engine's /metrics for --engine-metrics (None otherwise)."""
+    if not getattr(args, "engine_metrics", False):
+        return None
+    from agent_cap.profiling.engine import engine_root
+    from agent_cap.profiling.engine_metrics import EngineSampler
+
+    url = args.engine_metrics_url or args.profile_url or (engine_root(args.base_url) if args.base_url else None)
+    if not url:
+        raise SystemExit("--engine-metrics needs --engine-metrics-url (the self-hosted engine) when there is no --base-url")
+    path = out_dir / "engine_metrics.jsonl"
+    if path.exists():
+        path.unlink()
+    return EngineSampler(url, path, interval_s=args.engine_metrics_interval).start()
+
+
 def _attribute_kernels(args: argparse.Namespace, results: Path) -> None:
     from agent_cap.profiling.cli import attribute_results, format_summary
 
@@ -326,6 +349,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         env.setdefault(key, os.path.expandvars(value))
     # --yes: Harbor otherwise asks before loading [verifier.env] variables.
     print(f"harbor run -c {job_yaml} --yes", file=sys.stderr)
+    out_dir = Path(args.export_dir) if args.export_dir else Path("results") / "harbor" / config["job_name"]
+    sampler = _engine_sampler(args, out_dir)
     job_window = None
     profile = _profile_config(args)
     if profile is not None and args.profile_scope == "job":
@@ -337,6 +362,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         rc = subprocess.run([harbor, "run", "-c", str(job_yaml), "--yes"], env=env).returncode
     finally:
+        if sampler is not None:
+            sampler.stop()
+            print(f"engine metrics: {sampler.samples} samples ({sampler.errors} failed) in {sampler.out}",
+                  file=sys.stderr)
         if job_window is not None:
             job_window.stop()
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -346,7 +375,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not job_dir.is_dir():
         print(f"no job directory at {job_dir}; nothing to export", file=sys.stderr)
         return rc or 1
-    out_dir = Path(args.export_dir) if args.export_dir else Path("results") / "harbor" / config["job_name"]
     metrics, results = _export(job_dir, out_dir, dataset=args.teas_dataset or args.benchmark,
                                model=args.teas_model or args.model)
     print(f"results: {results}" + (f"\nTEAS metrics: {metrics}" if metrics else ""))
