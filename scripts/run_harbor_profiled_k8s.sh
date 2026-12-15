@@ -41,6 +41,8 @@ PORTFWD_TMUX_WINDOW="${PORTFWD_TMUX_WINDOW:-qwen38:portfwd}"
 TASK_NAMES="${TASK_NAMES:-}"
 
 PROFILE_MODE="${PROFILE_MODE:-rolling}"               # rolling | task
+PROFILE_ENGINE="${PROFILE_ENGINE:-vllm}"              # vllm | sglang
+PROFILE_ADMIN_KEY="${PROFILE_ADMIN_KEY:-}"            # Bearer token for SGLang 1.0 --admin-api-key
 ROLLING_INTERVAL_SEC="${ROLLING_INTERVAL_SEC:-420}"   # 7 min between rolling samples
 ROLLING_MAX_ITERATIONS="${ROLLING_MAX_ITERATIONS:-10}"
 ROLLING_WINDOW_WAIT_SEC="${ROLLING_WINDOW_WAIT_SEC:-30}"
@@ -94,26 +96,33 @@ rolling_sampler() {
     done
     while [ ! -f "$stop_flag" ]; do
         win=$((win + 1))
-        local prefix
+        local prefix payload
         prefix=$(printf "%s__w%04d" "$job_name" "$win")
+        if [ "$PROFILE_ENGINE" = "sglang" ]; then
+            payload="{\"profile_prefix\":\"${prefix}\",\"num_steps\":${ROLLING_MAX_ITERATIONS},\"activities\":[\"GPU\"],\"with_stack\":false,\"record_shapes\":false}"
+        else
+            payload="{\"profile_prefix\":\"${prefix}\",\"max_iterations\":${ROLLING_MAX_ITERATIONS}}"
+        fi
+        local auth_hdr=()
+        [ -n "$PROFILE_ADMIN_KEY" ] && auth_hdr=(-H "Authorization: Bearer ${PROFILE_ADMIN_KEY}")
         local code
         code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${ENGINE_URL}/start_profile" \
-            -H "Content-Type: application/json" \
-            -d "{\"profile_prefix\":\"${prefix}\",\"max_iterations\":${ROLLING_MAX_ITERATIONS}}" 2>/dev/null || echo "000")
+            -H "Content-Type: application/json" "${auth_hdr[@]}" \
+            -d "$payload" 2>/dev/null || echo "000")
         if [ "$code" = "409" ]; then
-            curl -sf -X POST "${ENGINE_URL}/stop_profile" >/dev/null 2>&1 || true
+            curl -sf -X POST "${ENGINE_URL}/stop_profile" "${auth_hdr[@]}" >/dev/null 2>&1 || true
             sleep 1
             code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${ENGINE_URL}/start_profile" \
-                -H "Content-Type: application/json" \
-                -d "{\"profile_prefix\":\"${prefix}\",\"max_iterations\":${ROLLING_MAX_ITERATIONS}}" 2>/dev/null || echo "000")
+                -H "Content-Type: application/json" "${auth_hdr[@]}" \
+                -d "$payload" 2>/dev/null || echo "000")
         fi
-        log "[sampler] window=${prefix} start HTTP=${code} (max_iter=${ROLLING_MAX_ITERATIONS})"
+        log "[sampler] window=${prefix} start HTTP=${code} (engine=${PROFILE_ENGINE}, steps=${ROLLING_MAX_ITERATIONS})"
         for _ in $(seq 1 "$ROLLING_WINDOW_WAIT_SEC"); do
             [ -f "$stop_flag" ] && break
             sleep 1
         done
         local scode
-        scode=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${ENGINE_URL}/stop_profile" 2>/dev/null || echo "000")
+        scode=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${ENGINE_URL}/stop_profile" "${auth_hdr[@]}" 2>/dev/null || echo "000")
         log "[sampler] window=${prefix} stop HTTP=${scode}"
         local rest=$((ROLLING_INTERVAL_SEC - ROLLING_WINDOW_WAIT_SEC))
         [ "$rest" -lt 10 ] && rest=10
@@ -149,7 +158,7 @@ pull_and_attribute() {
         kubectl -n "$K8S_NS" exec "$pod" -- bash -c "
             shopt -s nullglob
             cd '${REMOTE_TRACE_DIR}'
-            files=( ${job_name}__*.pt.trace.json.gz )
+            files=( ${job_name}__*.trace.json.gz ${job_name}__*.trace.json )
             if [ \${#files[@]} -gt 0 ]; then
                 tar -cf - \"\${files[@]}\"
             fi
@@ -157,7 +166,7 @@ pull_and_attribute() {
     else
         kubectl -n "$K8S_NS" exec "$pod" -- bash -c "
             cd '${REMOTE_TRACE_DIR}'
-            mapfile -t files < <(find . -maxdepth 1 -name '*.pt.trace.json.gz' -newermt '@${start_epoch}' -printf '%f\n')
+            mapfile -t files < <(find . -maxdepth 1 \( -name '*.trace.json.gz' -o -name '*.trace.json' \) -newermt '@${start_epoch}' -printf '%f\n')
             if [ \${#files[@]} -gt 0 ]; then
                 tar -cf - \"\${files[@]}\"
             fi
@@ -165,7 +174,7 @@ pull_and_attribute() {
     fi
 
     local n_traces
-    n_traces=$(find "$local_traces" -maxdepth 1 -name '*.pt.trace.json.gz' | wc -l)
+    n_traces=$(find "$local_traces" -maxdepth 1 \( -name '*.trace.json.gz' -o -name '*.trace.json' \) | wc -l)
     log "COPIED ${n_traces} trace file(s) to ${local_traces}"
     if [ "$n_traces" -eq 0 ]; then
         log "WARN: 0 traces copied for ${job_name}"
@@ -205,6 +214,7 @@ run_job() {
         if [ "$PROFILE_MODE" = "task" ]; then
             extra_prof=(
                 --profile-kernels torch
+                --profile-engine "$PROFILE_ENGINE"
                 --profile-url "$ENGINE_URL"
                 --profile-scope task
                 --profile-max-iterations "$TASK_MAX_ITERATIONS"
@@ -239,7 +249,9 @@ run_job() {
             touch "$stop_flag"
             wait "$sampler_pid" 2>/dev/null || true
             rm -f "$stop_flag"
-            curl -sf -X POST "${ENGINE_URL}/stop_profile" >/dev/null 2>&1 || true
+            local stop_hdr=()
+            [ -n "$PROFILE_ADMIN_KEY" ] && stop_hdr=(-H "Authorization: Bearer ${PROFILE_ADMIN_KEY}")
+            curl -sf -X POST "${ENGINE_URL}/stop_profile" "${stop_hdr[@]}" >/dev/null 2>&1 || true
         fi
 
         log "END $name rc=$rc"
@@ -273,8 +285,13 @@ for stage in "${STAGES[@]}"; do
                 --ak teammates="$TEAMMATES" --task-names math-verify --concurrency 1
             ;;
         single-full)
-            run_job "nl2repo-${TAG}-dsh-single-prof-full-${STAMP}" \
-                --concurrency "$CONCURRENCY"
+            if [ -n "$TASK_NAMES" ]; then
+                run_job "nl2repo-${TAG}-dsh-single-prof-full-${STAMP}" \
+                    --concurrency "$CONCURRENCY" --task-names "$TASK_NAMES"
+            else
+                run_job "nl2repo-${TAG}-dsh-single-prof-full-${STAMP}" \
+                    --concurrency "$CONCURRENCY"
+            fi
             ;;
         team2-full)
             if [ -n "$TASK_NAMES" ]; then
