@@ -122,7 +122,9 @@ Why this claim:
   between calls, or be recomputed.
 * **Recent work shows the costs separately, on other workloads:**
   * keeping a waiting agent's KV cache costs serving capacity, and dropping it
-    costs recomputation [4];
+    costs recomputation [4]; in multi-agent applications, caches of agents
+    stalled on long function calls sit idle in GPU memory, and contention
+    evicts critical agents' caches [12];
   * cache pressure can collapse serving [5];
   * capping the cache raises the energy per completed agent task [10];
   * multi-agent workloads strain KV storage, and sharing context across agents
@@ -130,7 +132,8 @@ Why this claim:
   * in production, sibling agent requests rarely overlap [7].
 
   Nobody has measured, on the same tasks and the same machine, what switching
-  from a single agent to a multi-agent harness does to it.
+  from a single agent to a multi-agent harness does to it, nor how much KV is
+  held while agents wait on each other rather than on tools.
 * **It can fail.** If throughput stops growing because compute is saturated, or
   while both memory and compute have room, the claim is wrong, and the sweep
   says so.
@@ -272,6 +275,7 @@ Notes:
 9. D. Panigrahy et al. *Energy per Successful Goal: Goal-Level Energy Accounting for Agentic AI Systems.* [arXiv:2605.22883](https://arxiv.org/abs/2605.22883), May 2026. Charge every attempt to its goal; failed attempts cost about a full attempt each.
 10. S. Abkin et al. *Understanding the Energy Cost of Quantized Agents on Shared GPUs.* [arXiv:2610.41672](https://arxiv.org/abs/2610.41672), Oct 2026. Capping the cache raises energy per verified completion by 34% with 16 agents.
 11. S. Kapoor, B. Stroebl, Z. S. Siegel, N. Nadgir, A. Narayanan. *AI Agents That Matter.* TMLR 2025, [arXiv:2407.01502](https://arxiv.org/abs/2407.01502). Report accuracy together with cost.
+12. Z. Bian et al. *TokenCake: A KV-Cache-centric Serving Framework for LLM-based Multi-Agent Applications.* EuroSys 2027, [arXiv:2510.18586](https://arxiv.org/abs/2510.18586). Caches of agents stalled on long function calls idle in GPU memory; contention evicts critical agents' caches; up to 47.06% lower end-to-end latency in memory-constrained settings.
 
 ---
 
