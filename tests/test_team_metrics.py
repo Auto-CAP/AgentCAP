@@ -49,6 +49,8 @@ def test_job_metrics_team():
     assert j["kv_token_s_per_task"] == 1010 * 6 + 1205 + 520 * 2 and j["kv_waiting_share"] == round(4040 / 8305, 4)
     lead = j["by_role"]["lead"]
     assert lead["kv_share"] == round(7265 / 8305, 4) and lead["kv_waiting_share"] == round(4040 / 7265, 4)
+    assert lead["kv_waiting_agents_share"] == round(1010 / 7265, 4)
+    assert j["kv_waiting_agents_share"] == round(1010 / 8305, 4) and j["kv_waiting_tools_share"] == round(3030 / 8305, 4)
     assert lead["cache_hit"] == round(1600 / 2200, 4) and lead["requests"] == 2
     assert j["mfu"] is None and j["kv_usage_p95"] is None  # no engine metrics given
 
@@ -74,9 +76,12 @@ def test_kv_demand_counts_context_held_until_next_call():
     d = kv_demand(row)
     # lead: 1010 tokens 0-6 s (2 s in the call, 4 s waiting), then 1205 tokens for its last call (1 s)
     # worker1: 520 tokens during its only call (2 s)
-    assert d["by_role"]["lead"] == {"token_s": 1010 * 6 + 1205 * 1, "waiting_token_s": 1010 * 4}
+    # lead waits 2-6 s: 2-3 s while worker1's request runs (on agents), 3-6 s on tools
+    assert d["by_role"]["lead"] == {"token_s": 1010 * 6 + 1205 * 1, "waiting_token_s": 1010 * 4,
+                                    "waiting_agents_token_s": 1010 * 1}
     assert d["by_role"]["worker1"] == {"token_s": 520 * 2}
-    assert d["token_s"] == 8305 and d["waiting_token_s"] == 4040 and d["peak_context"] == 1205
+    assert d["token_s"] == 8305 and d["waiting_token_s"] == 4040 and d["waiting_agents_token_s"] == 1010
+    assert d["peak_context"] == 1205
     curve = demand_curve([row], capacity_tokens=1200)
     # 0-1 s 1010, 1-3 s 1010 + 520 = 1530, 3-6 s 1010, 6-7 s 1205: above 1200 during 3 of 7 s
     assert curve["peak_tokens"] == 1530 and curve["peak_over_capacity"] == 1.275
@@ -135,7 +140,8 @@ def test_report_cli(tmp_path, capsys):
     out = json.loads((tmp_path / "team" / "team_metrics.json").read_text())
     assert out["job"]["inputs"]["gpu_time_s"] == 10.0 and out["vs_baseline"]["accuracy_delta"] == 0.5
     text = capsys.readouterr().out
-    assert "1. Compute is idle" in text and "this job vs baseline: accuracy +50.0 pp" in text
+    assert "1. Compute is idle" in text and "waiting on other agents" in text
+    assert "this job vs baseline: accuracy +50.0 pp" in text
 
 
 # --------------------------------------------------------------------------- #

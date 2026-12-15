@@ -4,7 +4,7 @@ One PNG, four panels, one per step of the argument:
 
 (a) tasks per GPU-hour against concurrency: where throughput stops growing;
 (b) KV-cache usage p95 and MFU against concurrency: memory full, compute idle;
-(c) KV demand per task by role, in calls and while waiting: who holds the memory;
+(c) KV demand per task by agent: in calls, waiting on tools, waiting on other agents;
 (d) GPU-hours per solved task against concurrency: the cost.
 
 Needs matplotlib (``pip install matplotlib``).
@@ -129,7 +129,10 @@ def plot_sweep(data: Mapping[str, Any], out: Path, title: str = "") -> Path:
         for role, v in (first.get("by_role") or {}).items():
             total = float(v.get("kv_token_s_per_task") or 0.0)
             waiting = total * float(v.get("kv_waiting_share") or 0.0)
-            for part, width, hatch in (("in calls", total - waiting, None), ("waiting", waiting, "////")):
+            on_agents = total * float(v.get("kv_waiting_agents_share") or 0.0)
+            parts = (("in calls", total - waiting, None), ("waiting on tools", waiting - on_agents, "////"),
+                     ("waiting on agents", on_agents, "xxxx"))
+            for part, width, hatch in parts:
                 if width <= 0:
                     continue
                 c.barh(i, width, left=left, height=0.55, color=role_color[role], edgecolor=SURFACE,
@@ -144,11 +147,12 @@ def plot_sweep(data: Mapping[str, Any], out: Path, title: str = "") -> Path:
 
     handles = [Patch(color=role_color[r], label=r) for r in roles]
     handles += [Patch(facecolor="#bbbbbb", edgecolor=SURFACE, label="in calls"),
-                Patch(facecolor="#bbbbbb", edgecolor=SURFACE, hatch="////", alpha=0.55, label="while waiting")]
+                Patch(facecolor="#bbbbbb", edgecolor=SURFACE, hatch="////", alpha=0.55, label="waiting on tools"),
+                Patch(facecolor="#bbbbbb", edgecolor=SURFACE, hatch="xxxx", alpha=0.55, label="waiting on agents")]
     c.legend(handles=handles, frameon=False, fontsize=8, loc="lower left", ncol=min(4, len(handles)))
     c.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
         lambda v, _: f"{v / 1e6:g}M" if v >= 1e6 else (f"{v / 1e3:g}k" if v >= 1e3 else f"{v:g}")))
-    _style(c, "(c) Who holds the KV cache", "", "KV demand per task (token-seconds)")
+    _style(c, "(c) Who holds the KV cache, and while doing what", "", "KV demand per task (token-seconds)")
     c.grid(axis="x", color=GRID, linewidth=0.8)
     c.grid(axis="y", visible=False)
 

@@ -31,6 +31,7 @@ COLUMNS = [
     "gpu_hours_per_solved", "tokens_per_task", "request_duty", "engine_busy_fraction", "mfu", "achieved_tflops_per_gpu",
     "kv_usage_p95", "kv_full_fraction", "preemptions_per_task", "engine_prefix_hit_rate",
     "recomputed_prefill_per_solved", "kv_token_s_per_task", "kv_token_s_per_solved", "kv_waiting_share",
+    "kv_waiting_agents_share", "parallelism",
     "peak_over_capacity", "time_over_capacity",
 ]
 _NAME = re.compile(r"^(?:sweep-)?(?P<config>.+?)-c(?P<c>\d+)(?:-|$)")

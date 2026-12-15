@@ -170,14 +170,16 @@ An agent can download a reference implementation from PyPI instead of writing
 one; scan trajectories before reporting NL2Repo results
 ([docs/harbor.md](docs/harbor.md#nl2repo)).
 
-### 9. Multi-agent metrics: is the team memory-bound?
+### 9. Multi-agent metrics: what a multi-agent harness does to the machine
 
-On a self-hosted engine, an agent team's GPU is mostly idle while agents wait
-for tools, but their KV cache has to stay resident. AgentCAP tests whether that
-memory, not compute, limits how many tasks a GPU serves. Add `--engine-metrics`
-to any run above to record the engine's `/metrics` (KV-cache usage,
-preemptions, prefix-cache hits, FLOPs) during the run. Then compare the team
-with the single agent on the same tasks:
+One model on one machine: run the same tasks with a single agent and with a
+multi-agent harness (subagents, a team, plan-execute), and see what changes on
+the machine. Agents compute little but keep their contexts in the KV cache,
+also while waiting on tools and on each other. AgentCAP tests whether that
+memory, not compute, limits how many tasks the machine runs at once. Add
+`--engine-metrics` to any run above to record the engine's `/metrics` (KV-cache
+usage, preemptions, prefix-cache hits, FLOPs) during the run. Then compare the
+multi-agent run with the single agent:
 
 ```bash
 python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
@@ -194,7 +196,8 @@ MODEL=Qwen/Qwen3.8-27B-FP8 GPUS=1 TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 1
 
 The sweep prints a verdict per configuration (memory-bound, compute-bound, or
 bound elsewhere) and draws four figures: throughput; KV usage against MFU; KV
-held per role; GPU-hours per solved task. The claim, the evidence, every metric
+held per agent (in calls, waiting on tools, waiting on other agents); GPU-hours
+per solved task. The claim, the evidence, every metric
 and the references are in [docs/metrics.md §5](docs/metrics.md#5-multi-agent-metrics).
 Kernel-level profiling (`python -m agent_cap.profiling`) is deferred; see
 [docs/profiling.md](docs/profiling.md).

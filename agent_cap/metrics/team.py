@@ -1,15 +1,18 @@
-"""Multi-agent metrics: is a self-hosted agent team memory-bound?
+"""Multi-agent metrics: what subagents and agent teams do to the machine serving the model.
 
-The claim (docs/metrics.md section 5): the GPU of a self-hosted agent team is
-mostly idle, yet how many tasks it serves, and so the cost per solved task, is
-set by the KV cache the agents need kept while they wait for tools; a team
-multiplies that need. The report follows the evidence:
+One model, served on one machine. Run the same tasks with a single agent and
+with a multi-agent harness (subagents, a lead with teammates, plan-execute).
+The claim (docs/metrics.md section 5): the multi-agent harness costs the machine
+capacity through memory, not compute. Its agents hold more KV cache, partly
+while waiting on each other, and that limits how many tasks the machine runs
+at once. The report follows the evidence:
 
 1. compute is idle: request duty (GAR), engine busy fraction, MFU;
 2. memory fills first: KV-cache usage, preemptions, prefix-cache hit rate and
    recomputed prefill (engine ``/metrics``, ``engine_metrics.jsonl``);
-3. a team needs more KV: KV demand per task (context x time held), the part
-   held while waiting, per role, and the job's peak demand against KV capacity;
+3. multi-agent: KV demand per task (context x time held), held while waiting
+   on tools or on other agents, per role; parallelism; peak demand against KV
+   capacity;
 4. conclusion: GPU-hours per solved task, against the single agent.
 
 Inputs: ``results.jsonl`` (request times and tokens in ``turn_stats``), and
@@ -47,18 +50,40 @@ def agent_interval_ms(row: Mapping[str, Any]) -> Optional[Tuple[float, float]]:
     return min(r["start"] for r in reqs), max(r["end"] for r in reqs)
 
 
-def kv_holds(row: Mapping[str, Any]) -> List[Tuple[str, float, float, int, bool]]:
-    """KV demand of one task as intervals: (role, from_ms, to_ms, context tokens, waiting).
+def _split_wait(a: float, b: float, others: List[Tuple[float, float]]) -> List[Tuple[float, float, str]]:
+    """Split a waiting interval into stretches spent waiting on other agents (one of them
+    has a model request in flight) and on tools (none has)."""
+    segs: List[Tuple[float, float, str]] = []
+    t = a
+    for s, e in others:
+        if e <= t or s >= b:
+            continue
+        s2, e2 = max(s, t), min(e, b)
+        if s2 > t:
+            segs.append((t, s2, "tools"))
+        segs.append((s2, e2, "agents"))
+        t = e2
+    if t < b:
+        segs.append((t, b, "tools"))
+    return segs
+
+
+def kv_holds(row: Mapping[str, Any]) -> List[Tuple[str, float, float, int, str]]:
+    """KV demand of one task as intervals: (role, from_ms, to_ms, context tokens, state).
 
     An agent (one role) needs its context, ``input + output`` tokens of its
     latest request, kept from that request's start until its next request
-    starts, so that the next call does not recompute it. The part between a
-    request's end and the next start is time spent waiting (tools, other
-    agents). After its last request the agent needs nothing kept.
+    starts, so that the next call does not recompute it. ``state`` is ``call``
+    while its request runs; between a request's end and its next start the agent
+    waits: on ``agents`` while another agent of the task has a model request in
+    flight (a lead waiting for its teammates, a planner for its executor), else
+    on ``tools``. After its last request the agent needs nothing kept.
     """
     by_role: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in requests_of(row):
         by_role[r["role"]].append(r)
+    others = {role: merge((r["start"], r["end"]) for o, rs in by_role.items() if o != role for r in rs)
+              for role in by_role}
     holds = []
     for role, reqs in by_role.items():
         reqs.sort(key=lambda r: r["start"])
@@ -66,29 +91,33 @@ def kv_holds(row: Mapping[str, Any]) -> List[Tuple[str, float, float, int, bool]
             ctx = r["input"] + r["output"]
             if i + 1 < len(reqs):
                 nxt = reqs[i + 1]["start"]
-                holds.append((role, r["start"], min(r["end"], nxt), ctx, False))
+                holds.append((role, r["start"], min(r["end"], nxt), ctx, "call"))
                 if nxt > r["end"]:
-                    holds.append((role, r["end"], nxt, ctx, True))
+                    holds += [(role, a, b, ctx, state) for a, b, state in _split_wait(r["end"], nxt, others[role])]
             else:
-                holds.append((role, r["start"], r["end"], ctx, False))
+                holds.append((role, r["start"], r["end"], ctx, "call"))
     return holds
 
 
 def kv_demand(row: Mapping[str, Any]) -> Dict[str, Any]:
-    """KV demand of one task in token-seconds, in total, while waiting, and per role."""
-    total = waiting = 0.0
+    """KV demand of one task in token-seconds: in total, while waiting, while waiting on
+    other agents, and per role."""
+    total = waiting = on_agents = 0.0
     roles: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
     peak = 0
-    for role, a, b, ctx, wait in kv_holds(row):
+    for role, a, b, ctx, state in kv_holds(row):
         ts = ctx * max(0.0, b - a) / 1000.0
         total += ts
         roles[role]["token_s"] += ts
-        if wait:
+        if state != "call":
             waiting += ts
             roles[role]["waiting_token_s"] += ts
+        if state == "agents":
+            on_agents += ts
+            roles[role]["waiting_agents_token_s"] += ts
         peak = max(peak, ctx)
-    return {"token_s": total, "waiting_token_s": waiting, "peak_context": peak,
-            "by_role": {r: dict(v) for r, v in roles.items()}}
+    return {"token_s": total, "waiting_token_s": waiting, "waiting_agents_token_s": on_agents,
+            "peak_context": peak, "by_role": {r: dict(v) for r, v in roles.items()}}
 
 
 def demand_curve(rows: Sequence[Mapping[str, Any]], capacity_tokens: Optional[int] = None) -> Dict[str, Any]:
@@ -151,7 +180,7 @@ def job_metrics(
     engine = dict(engine or {})
     tok: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     union_ms = sum_ms = e2e_ms = 0.0
-    kv_total = kv_wait = 0.0
+    kv_total = kv_wait = kv_wait_agents = 0.0
     kv_role: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
     agent_spans = []
     passed = 0
@@ -173,6 +202,7 @@ def job_metrics(
         d = kv_demand(row)
         kv_total += d["token_s"]
         kv_wait += d["waiting_token_s"]
+        kv_wait_agents += d["waiting_agents_token_s"]
         for role, v in d["by_role"].items():
             for key, val in v.items():
                 kv_role[role][key] += val
@@ -210,6 +240,8 @@ def job_metrics(
         "kv_token_s_per_solved": _ratio(kv_total, passed, 0),
         "kv_gb_s_per_task": gb(kv_total / n) if n else None,
         "kv_waiting_share": _ratio(kv_wait, kv_total),
+        "kv_waiting_tools_share": _ratio(kv_wait - kv_wait_agents, kv_total),
+        "kv_waiting_agents_share": _ratio(kv_wait_agents, kv_total),
         "kv_demand": demand_curve(rows, capacity),
         "io_ratio": _ratio(all_in, all_out, 1),
         "parallelism": _ratio(sum_ms, union_ms, 2),
@@ -225,6 +257,7 @@ def job_metrics(
                 "kv_token_s_per_task": _ratio(kv_role[role]["token_s"], n, 0),
                 "kv_share": _ratio(kv_role[role]["token_s"], kv_total),
                 "kv_waiting_share": _ratio(kv_role[role]["waiting_token_s"], kv_role[role]["token_s"]),
+                "kv_waiting_agents_share": _ratio(kv_role[role]["waiting_agents_token_s"], kv_role[role]["token_s"]),
                 "cache_hit": _ratio(tok[role]["cached_tokens"], tok[role]["input_tokens"]),
                 "io_ratio": _ratio(tok[role]["input_tokens"], tok[role]["output_tokens"], 1),
             }
@@ -322,10 +355,12 @@ REPORT = [
     ("   preemptions per task", "preemptions_per_task", ""),
     ("   prefix-cache hit rate (engine)", "engine_prefix_hit_rate", "pct"),
     ("   recomputed prefill tokens / solved", "recomputed_prefill_per_solved", "int"),
-    ("3. A team needs more KV", None, ""),
+    ("3. Multi-agent: more KV, held while waiting", None, ""),
     ("   KV demand per task (token-s)", "kv_token_s_per_task", "int"),
     ("   KV demand per task (GB-s)", "kv_gb_s_per_task", ""),
-    ("   of which while waiting", "kv_waiting_share", "pct"),
+    ("   of which waiting on tools", "kv_waiting_tools_share", "pct"),
+    ("   of which waiting on other agents", "kv_waiting_agents_share", "pct"),
+    ("   parallelism (requests in flight)", "parallelism", ""),
     ("   input:output tokens", "io_ratio", ""),
     ("Conclusion", None, ""),
     ("   GPU-hours per solved task", "gpu_hours_per_solved", ""),
@@ -352,10 +387,11 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
         basis = (d.get("inputs") or {}).get("time_basis")
         if basis:
             lines.append(f"   {name}: GPU time from {basis} ({d['inputs']['gpu_time_s']} s x {d['inputs']['gpus']} GPUs)")
-    lines.append("per role (this job): requests, KV share, KV held while waiting, cache hit, input:output")
+    lines.append("per role (this job): requests, KV share; of its KV: waiting, waiting on agents; cache hit, input:output")
     for role, v in job["by_role"].items():
         lines.append(f"  {role:16s} {v['requests']:>6d} {_fmt(v['kv_share'], 'pct'):>8s} "
-                     f"{_fmt(v['kv_waiting_share'], 'pct'):>8s} {_fmt(v['cache_hit'], 'pct'):>8s} {_fmt(v['io_ratio']):>8s}")
+                     f"{_fmt(v['kv_waiting_share'], 'pct'):>8s} {_fmt(v['kv_waiting_agents_share'], 'pct'):>8s} "
+                     f"{_fmt(v['cache_hit'], 'pct'):>8s} {_fmt(v['io_ratio']):>8s}")
     if cmp:
         d = cmp.get("accuracy_delta")
         parts = [f"accuracy {d * 100:+.1f} pp" if d is not None else "accuracy -"]

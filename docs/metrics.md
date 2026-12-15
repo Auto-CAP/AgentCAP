@@ -10,7 +10,7 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 | `results.jsonl` | Task | One JSON row per task: grading rewards, E2E latency, total and per-role token usage, per-request `turn_stats`, team spawn counts, agent execution times, and, when kernel-profiled, `agentcard.kernels` ([appendix](#appendix-gpu-kernel-level-profiling-deferred)) |
 | `detailed-results_<dataset>_<ts>.jsonl` | Request | One JSON row per LLM request for TEASBench cost/latency analysis (prefill, decode, TPOT, throughput, tokens, tool calls) |
 | `engine_metrics.jsonl` | Run | vLLM `/metrics` samples taken during the run (`--engine-metrics`, or `python -m agent_cap.metrics sample`): KV-cache usage, running/waiting requests, preemptions, prefix-cache hits, FLOPs ([§5](#5-multi-agent-metrics)) |
-| `team_metrics.json` | Job | Multi-agent metrics (`python -m agent_cap.metrics report`): compute use, memory pressure, KV demand per task and per role, GPU-hours per solved task, optionally against a single-agent baseline ([§5](#5-multi-agent-metrics)) |
+| `team_metrics.json` | Job | Multi-agent metrics (`python -m agent_cap.metrics report`): compute use, memory pressure, KV demand per task and per agent (in calls, waiting on tools, waiting on other agents), GPU-hours per solved task, optionally against the single agent ([§5](#5-multi-agent-metrics)) |
 | `sweep-<stamp>.csv`, `.json`, `.png` | Sweep | One row per configuration and concurrency; saturation point and verdict per configuration; the figure (`scripts/sweep_concurrency.sh`, [§5](#5-multi-agent-metrics)) |
 | `kernels_summary.json` | Job | Kernel profiling, deferred: GPU kernel time per task, phase, category and role ([appendix](#appendix-gpu-kernel-level-profiling-deferred)) |
 | `metadata_<dataset>_<ts>.json` | Job | TEASBench run metadata (dataset, model, timestamps, config) |
@@ -84,40 +84,70 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-These metrics answer one question for self-hosted deployments: is an agent
-team limited by GPU memory rather than compute? They need request times and
-tokens (`results.jsonl`) and the engine's `/metrics`. They need no kernel
-traces. The code is in `agent_cap/metrics` and the command is
-`python -m agent_cap.metrics`.
+One model, served on one machine. The same tasks run once with a single agent
+and once with a multi-agent harness: subagents, a lead with teammates, or
+plan-execute. These metrics show what the multi-agent harness does to that
+machine. They need request times and tokens (`results.jsonl`) and the engine's
+`/metrics`, and no kernel traces. The code is in `agent_cap/metrics` and the
+command is `python -m agent_cap.metrics`.
 
 ### The claim
 
-**On a self-hosted engine, an agent team's GPU is mostly idle, yet how many
-tasks it can serve, and so the cost per solved task, is limited by the KV cache
-the agents need kept while they wait for tools. A team multiplies that need.**
-For agent teams, provision KV memory, not compute. A team is worth deploying
-only if its accuracy gain pays for the memory it holds.
+**On one machine serving one model, a multi-agent harness costs the machine
+capacity through memory, not compute. Its agents hold more KV cache than a
+single agent does, much of it while waiting on tools and on each other. That,
+not GPU compute, limits how many tasks the machine can run at once.** The
+harness is worth it on that machine only if its accuracy gain pays for the
+capacity it takes.
+
+A multi-agent harness differs from a single agent on the machine in three ways:
+
+1. **More contexts.** Each agent keeps its own context in the KV cache. A shared
+   prefix (the same task spec, the same system prompt) is cached once, so k
+   agents cost less than k times one.
+2. **Waiting on each other.** A single agent only waits on tools. In a
+   multi-agent harness, agents also wait on other agents (a lead on its
+   teammates, a planner on its executor). Their contexts stay resident all the
+   while, with nothing computed.
+3. **Requests that can batch.** Agents working at the same time send requests
+   the engine can batch, which uses the GPU better. That only happens if their
+   requests actually overlap.
 
 Why this claim:
 
-* **It is the hardware side of AgentCARD's main finding.** The executor reads
-  about 200 times more input tokens than the planner emits, because it re-reads
-  the growing tool transcript on every turn (Appendix B.3). On a self-hosted
-  GPU those tokens are KV cache that must stay resident between calls, or be
-  recomputed.
-* **Recent work shows the pieces separately, on other workloads:**
-  * agents spend most of their time outside the model [1] [2] [3];
+* **The premise holds for agents in general.** Agents spend most of their time
+  outside the model [1] [2] [3]. Each call re-reads a growing transcript:
+  AgentCARD's executor reads about 200 times more input tokens than the planner
+  emits (Appendix B.3). Those tokens are KV cache that must stay resident
+  between calls, or be recomputed.
+* **Recent work shows the costs separately, on other workloads:**
   * keeping a waiting agent's KV cache costs serving capacity, and dropping it
     costs recomputation [4];
   * cache pressure can collapse serving [5];
   * capping the cache raises the energy per completed agent task [10];
-  * multi-agent workloads strain KV storage [6].
+  * multi-agent workloads strain KV storage, and sharing context across agents
+    relieves it [6];
+  * in production, sibling agent requests rarely overlap [7].
 
-  Nobody has shown the chain (idle compute, full memory, a team making it
-  worse) on the same tasks.
+  Nobody has measured, on the same tasks and the same machine, what switching
+  from a single agent to a multi-agent harness does to it.
 * **It can fail.** If throughput stops growing because compute is saturated, or
   while both memory and compute have room, the claim is wrong, and the sweep
   says so.
+
+**Two kinds of workload.**
+
+* **Tool-heavy tasks (NL2Repo).** The GPU computes little, and the KV cache is
+  held mostly while agents wait. This is where the claim should show most
+  clearly.
+* **Reasoning-heavy tasks (IMO-AnswerBench).** Agents spend their time in long
+  generations and their tools return quickly, so the engine stays busy and
+  little KV is held while waiting. MFU is low here too, because decoding is
+  bound by memory bandwidth, not compute, so judge idleness by the engine busy
+  fraction.
+
+The contrast between the two shows how much of the multi-agent cost comes from
+waiting.
 
 ### The test
 
@@ -162,8 +192,8 @@ python -m agent_cap.metrics plot --sweep results/harbor/sweep-<stamp>.json
 |---|---|---|---|---|
 | 1 | Compute is idle | MFU, engine busy fraction, request duty (GAR) | MFU stays well below 50% at every concurrency | MFU approaches its practical peak (about 50% or more) |
 | 2 | Memory fills first | at the saturation point: KV-cache usage p95, preemptions per task; across concurrency: engine prefix-cache hit rate, recomputed prefill per solved task | throughput stops growing where KV usage reaches about 90% or preemptions start, while MFU is still low; hit rate falls and recomputed prefill rises with concurrency | throughput stops growing with KV usage well below 90% and no preemptions |
-| 3 | A team needs more KV | KV demand per task, its share held while waiting, per role; peak KV demand against the engine's KV capacity | the team's KV demand per task is higher, it saturates at a lower concurrency, and most of its demand is held while waiting | the team's KV demand per task is no higher than the single agent's |
-| C | Conclusion | GPU-hours per solved task against concurrency, single agent and team | the team's curve flattens earlier; the team is worth it only where its accuracy gain outweighs that [8] [9] [11] | |
+| 3 | The multi-agent harness needs more KV | KV demand per task against the single agent's; its share held while waiting on tools and on other agents, per agent; parallelism; peak KV demand against the engine's KV capacity | the multi-agent KV demand per task is higher, a visible part is held while agents wait on each other, and it saturates at a lower concurrency | its KV demand per task is no higher than the single agent's |
+| C | Conclusion | tasks per GPU-hour and GPU-hours per solved task against concurrency, single agent and multi-agent | the multi-agent curve flattens earlier: the machine runs fewer tasks at once; the harness is worth it only where its accuracy gain outweighs that [8] [9] [11] | |
 
 The sweep's verdict per configuration applies these rules at the **saturation
 point**, the lowest concurrency whose tasks per GPU-hour reach 90% of the best:
@@ -193,7 +223,7 @@ Either outcome is worth reporting.
 |---|---|---|
 | (a) Throughput | Tasks per GPU-hour against concurrency, one line per configuration; the saturation point circled with its verdict | Where each line flattens; the team flattening at a lower concurrency |
 | (b) Memory fills, compute stays idle | KV-cache usage p95 (solid) and MFU (dashed) against concurrency, on one percentage axis | KV reaching the 90% line where (a) flattens, while MFU stays low |
-| (c) Who holds the KV cache | KV demand per task for each configuration (at its lowest concurrency), split by role; plain while in a model call, hatched while waiting | The team's bar being longer, most of it hatched, most of it the executor's or the lead's |
+| (c) Who holds the KV cache, and while doing what | KV demand per task for each configuration (at its lowest concurrency), split by agent; plain while in a model call, `////` while waiting on tools, `xxxx` while waiting on other agents | The multi-agent bar being longer, and how much of it is `xxxx`: memory held only because agents wait on each other |
 | (d) Cost per solved task | GPU-hours per solved task against concurrency | The team's floor being higher, unless its accuracy gain closes the gap |
 
 ### The metrics
@@ -209,12 +239,13 @@ Either outcome is worth reporting.
 | Prefix-cache hit rate (engine) | ratio | Increase of `vllm:prefix_cache_hits` over that of `vllm:prefix_cache_queries`, in tokens | `engine_metrics.jsonl` |
 | Recomputed prefill per solved task | tokens | Prompt tokens processed minus those served from cache, divided by solved tasks: context the engine computed again | `engine_metrics.jsonl` |
 | KV demand per task | token-s (GB-s with `--kv-bytes-per-token`) | For each agent (role) of the task: its context after a request (input + output tokens) times the time until its next request starts; for its last request, the request's own duration. Summed over agents. This is what the task needs kept to avoid recomputation, not what vLLM allocated | `results.jsonl` |
-| KV demand held while waiting | ratio | The part of KV demand between a request's end and the agent's next request (tools, other agents) | `results.jsonl` |
+| KV demand held while waiting on tools | ratio | The part of KV demand between a request's end and the agent's next request, while no other agent of the task has a model request in flight | `results.jsonl` |
+| KV demand held while waiting on other agents | ratio | The same, while another agent of the task has a model request in flight (a lead waiting on its teammates, a planner on its executor). Zero for a single agent. An approximation: an agent running a tool while a teammate calls the model counts here too | `results.jsonl` |
 | Peak KV demand / capacity | ratio | Highest total KV demand of all tasks in flight at once, over the engine's KV capacity (`num_gpu_blocks × block_size` from `vllm:cache_config_info`), and the share of time above it | both |
 | GPU time | s | Time during which at least one task's agent ran: the union of Harbor's agent-execution intervals (`agentcard.agent_execution`). Image builds and the verifier are left out. Without agent times, the TEAS job wall time | `results.jsonl` |
 | Tasks, and solved tasks, per GPU-hour | 1/GPU-h | Tasks (solved tasks) divided by `GPU time × GPUs / 3600` | `results.jsonl` |
 | GPU-hours per solved task | GPU-h | `GPU time × GPUs / 3600 / solved tasks` | `results.jsonl` |
-| Parallelism | requests | `Σ latency_s / Σ requests_s`: how many of a task's requests are in flight at once while any is. In production, sibling agent requests rarely overlap [7] | `results.jsonl` |
+| Parallelism | requests | `Σ latency_s / Σ requests_s`: how many of a task's requests are in flight at once while any is. 1.0 for a single agent; above 1.0 only if agents call the model at the same time, which is when the engine can batch them [7] | `results.jsonl` |
 
 Notes:
 
