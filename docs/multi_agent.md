@@ -85,7 +85,15 @@ called. $s'$ is the start of the same agent's next call; $T$ is the task's time.
 
 $$\text{alive} = \frac{1}{T}\sum_{\text{agents}} (\text{last } e - \text{first } s) \qquad \text{active} = \frac{1}{T}\sum_{\text{agents}} \text{time in calls}$$
 
-Example: 1.78 alive, 0.67 active (figure, panel b).
+Both are the average number of agents over the task, i.e. the area under the
+line in panel b of the figure divided by the task's 9 s:
+
+- alive: lead 9 s (0–9) + worker 7 s (1–8) = 16 agent·s, over 9 s = **1.78**.
+  On average, 1.78 contexts sit in the KV cache.
+- active: lead 2 s + worker 4 s in calls = 6 agent·s, over 9 s = **0.67**.
+  On average, 0.67 agents are computing.
+
+So only 0.67 / 1.78 = 38% of the contexts held are in use at any moment.
 
 **2. Memory idle waiting on other agents**
 
