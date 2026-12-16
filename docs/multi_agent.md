@@ -1,16 +1,30 @@
 # Multi-Agent Coding on One Serving Machine
 
-One model is served by one vLLM instance on one machine, e.g. Qwen3.8-27B-FP8
-on 2×H100 with tensor parallelism. We run the same NL2Repo tasks with a single
-agent and with a team (a DSH lead with teammates, or an agent with subagents),
-and measure what the team changes on that machine.
+## Summary
 
-**Expected answer.** A team keeps several contexts in GPU memory, but few of
-them compute at once. Its agents wait on tools and on each other, and rarely
-call the model together, so the engine cannot batch them. The team costs
-memory, not compute, and is worth running only if its speedup and accuracy
-gain pay for that memory. If the data show the opposite, e.g. teammates often
-call the model together, the answer is that the team uses the GPU better.
+**What we show.** When one machine serves one model, a multi-agent coding
+team spends the machine's GPU memory, not its compute. The team keeps several
+agents' contexts in memory, but those agents mostly wait, on tools and on each
+other. They rarely call the model at the same time, so the engine cannot batch
+them, and part of their compute goes to coordinating instead of coding. A team
+is therefore worth running only if its speedup and accuracy gain pay for the
+extra memory.
+
+**How.** We run the same NL2Repo tasks with a single agent and with a team (a
+DSH lead with teammates, or an agent with subagents), on one model served by
+one vLLM instance on one machine, e.g. Qwen3.8-27B-FP8 on 2×H100 with tensor
+parallelism. Each step of the claim is measured by one metric:
+
+| Step of the claim | Metric | Expected |
+|---|---|---|
+| The team keeps more contexts in memory than it computes with | 1. Active vs alive agents | alive well above active |
+| Much of that memory is held by agents waiting on each other, which a single agent never does | 2. Memory held waiting on other agents | a large share |
+| The agents rarely call the model together, so the engine cannot batch them | 3. Overlap | low |
+| Part of the compute goes to coordination, not to the task | 4. Coordination share | a large share |
+| Net result: the team saves less time than the memory it adds | 5. Speedup per memory | below 1 |
+
+**What would prove it wrong.** High overlap and a speedup per memory above 1.
+Then the team uses the GPU better than a single agent, and that is the result.
 
 ## Data
 
@@ -102,19 +116,20 @@ agent called again. It shows whether waiting gets contexts evicted and
 recomputed [7] [8]. It needs vLLM's `--enable-prompt-tokens-details`, which the
 `k8s/serve_*.yaml` configs set.
 
-## Conclusion
+## Result
 
-| # | Team costs memory, not compute | Team uses the GPU better |
-|---|---|---|
-| 1 | alive well above active | active close to alive |
-| 2 | large | near 0 |
-| 3 | low | high |
-| 4 | large | small |
-| 5 | below 1 | above 1 |
+| Metric | Expected | Example | NL2Repo |
+|---|---|---|---|
+| 1. Active vs alive agents | alive well above active | 0.67 active, 1.78 alive | pending |
+| 2. Memory held waiting on other agents | a large share | 28% | pending |
+| 3. Overlap | low | 0% | pending |
+| 4. Coordination share | a large share | 29% | pending |
+| 5. Speedup per memory | below 1 | 0.87 | pending |
+| Accuracy change | – | – | pending |
 
-The example falls in the left column: on this machine the team is worth
-running only if it solves more tasks. `report` prints the accuracy change next
-to metric 5.
+The example matches the claim on every metric: on this machine its team is
+worth running only if it solves more tasks. The NL2Repo column comes from
+`report` (below), which prints the accuracy change next to metric 5.
 
 ## How to run
 
