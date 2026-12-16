@@ -231,6 +231,90 @@ def cache_reuse(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     }
 
 
+# Roles that coordinate rather than do the task themselves (CAPAgent strategies, DSH lead).
+COORDINATOR_ROLES = {"planner", "supervisor", "lead", "orchestrator", "coordinator", "manager"}
+
+
+def _coordination_requests(reqs: Sequence[Mapping[str, Any]]) -> List[bool]:
+    """Which requests coordinate: they call a coordination tool, come from a coordinating
+    role, or call no tool from an agent that delegates (a lead's final synthesis)."""
+    delegates = {r["role"] for r in reqs if any(n in COORDINATION_TOOLS for n in (r.get("tools") or []))}
+    out = []
+    for r in reqs:
+        names = r.get("tools")
+        out.append(bool(
+            any(n in COORDINATION_TOOLS for n in (names or []))
+            or r["role"].lower() in COORDINATOR_ROLES
+            or (names == [] and r["role"] in delegates)
+        ))
+    return out
+
+
+def multi_agent(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Metrics that exist only with several agents, over the tasks that have them.
+
+    * agents alive vs in a model call: an agent is alive (its context must be
+      kept) from its first request to its last; memory follows alive agents,
+      compute follows agents in a call;
+    * GPU work spent on coordination: prompt tokens computed plus tokens
+      generated in coordinating requests (spawning, waiting, delegating,
+      merging), over all;
+    * time with requests of two or more agents in flight, i.e. when the engine
+      can batch the team's agents together;
+    * subagents' first prompt: how much was already cached from the others
+      (shared), and how many tokens were computed (duplicated otherwise).
+    """
+    tasks = 0
+    span = alive = active = overlap = calls = 0.0
+    coord_work = work = 0.0
+    first_cached = first_input = 0.0
+    agents = 0
+    for row in rows:
+        reqs = sorted(requests_of(row), key=lambda r: r["start"])
+        roles = list(dict.fromkeys(r["role"] for r in reqs))
+        if len(roles) < 2:
+            continue
+        tasks += 1
+        agents += len(roles)
+        t0, t1 = reqs[0]["start"], max(r["end"] for r in reqs)
+        span += t1 - t0
+        for role in roles:
+            mine = [r for r in reqs if r["role"] == role]
+            alive += max(r["end"] for r in mine) - mine[0]["start"]
+            active += sum(b - a for a, b in merge((r["start"], r["end"]) for r in mine))
+            if role != roles[0]:
+                first_cached += min(mine[0]["cached"], mine[0]["input"])
+                first_input += mine[0]["input"]
+        events = sorted([(r["start"], 1) for r in reqs] + [(r["end"], -1) for r in reqs])
+        n, last = 0, None
+        for t, d in events:
+            if last is not None:
+                if n >= 2:
+                    overlap += t - last
+                if n >= 1:
+                    calls += t - last
+            n += d
+            last = t
+        for r, is_coord in zip(reqs, _coordination_requests(reqs)):
+            w = max(0, r["input"] - r["cached"]) + r["output"]
+            work += w
+            if is_coord:
+                coord_work += w
+    if not tasks:
+        return {"tasks": 0}
+    return {
+        "tasks": tasks,
+        "agents_per_task": round(agents / tasks, 2),
+        "agents_alive": _ratio(alive, span, 2),
+        "agents_in_calls": _ratio(active, span, 2),
+        "alive_but_not_in_calls": _ratio(alive - active, alive),
+        "coordination_work_share": _ratio(coord_work, work),
+        "overlap_share": _ratio(overlap, calls),
+        "subagent_first_prompt_cached": _ratio(first_cached, first_input),
+        "subagent_first_prompt_computed_per_task": _ratio(first_input - first_cached, tasks, 0),
+    }
+
+
 def task_metrics(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Per-task request duty (GAR) and parallelism."""
     iv = [(r["start"], r["end"]) for r in requests_of(row)]
@@ -328,6 +412,9 @@ def job_metrics(
         "kv_demand": demand_curve(rows, capacity),
         "io_ratio": _ratio(all_in, all_out, 1),
         "cache_reuse": cache_reuse(rows),
+        "multi_agent": multi_agent(rows),
+        "agent_time_s_per_task": _ratio(sum(b - a for a, b in agent_spans) / 1000.0, len(agent_spans), 1)
+        if agent_spans else None,
         "parallelism": _ratio(sum_ms, union_ms, 2),
         # conclusion
         "gpu_hours_per_solved": _ratio(gpu_h, passed) if gpu_h is not None else None,
@@ -360,8 +447,15 @@ def compare(team: Mapping[str, Any], baseline: Mapping[str, Any]) -> Dict[str, A
         return round(a / b - 1.0, 4) if a is not None and b else None
 
     acc_t, acc_b = team.get("accuracy"), baseline.get("accuracy")
+    t_team, t_base = team.get("agent_time_s_per_task"), baseline.get("agent_time_s_per_task")
+    kv_team, kv_base = team.get("kv_token_s_per_task"), baseline.get("kv_token_s_per_task")
+    speedup = round(t_base / t_team, 3) if t_team and t_base else None
+    memory = round(kv_team / kv_base, 3) if kv_team and kv_base else None
     return {
         "accuracy_delta": round(acc_t - acc_b, 4) if acc_t is not None and acc_b is not None else None,
+        "speedup": speedup,  # single agent's time per task / the team's
+        "kv_memory_ratio": memory,  # the team's KV memory-time per task / the single agent's
+        "speedup_per_memory": round(speedup / memory, 3) if speedup and memory else None,
         "kv_token_s_per_task_change": rel("kv_token_s_per_task"),
         "gpu_hours_per_task_change": rel("gpu_hours_per_task"),
         "tokens_per_task_change": rel("tokens_per_task"),
@@ -436,6 +530,16 @@ def _fmt(v: Any, kind: str = "") -> str:
 
 REPORT = [
     ("accuracy", "accuracy", "pct"),
+    ("Multi-agent (tasks with several agents)", None, ""),
+    ("   agents per task", "multi_agent.agents_per_task", ""),
+    ("   agents alive (context kept), mean", "multi_agent.agents_alive", ""),
+    ("   agents in a model call, mean", "multi_agent.agents_in_calls", ""),
+    ("   alive agents' time not in a call", "multi_agent.alive_but_not_in_calls", "pct"),
+    ("   KV held while waiting on other agents", "kv_waiting_agents_share", "pct"),
+    ("   GPU work spent on coordination", "multi_agent.coordination_work_share", "pct"),
+    ("   call time with 2+ agents in flight", "multi_agent.overlap_share", "pct"),
+    ("   subagents' first prompt already cached", "multi_agent.subagent_first_prompt_cached", "pct"),
+    ("   subagents' first prompt computed / task", "multi_agent.subagent_first_prompt_computed_per_task", "int"),
     ("1. Compute is idle", None, ""),
     ("   request duty (GAR)", "request_duty", "pct"),
     ("   engine busy (requests running)", "engine_busy_fraction", "pct"),
@@ -460,8 +564,8 @@ REPORT = [
     ("   ... after waiting on tools", "cache_reuse.resume_hit_by_wait_kind.tools", "pct"),
     ("   ... after waiting on other agents", "cache_reuse.resume_hit_by_wait_kind.agents", "pct"),
     ("   context recomputed after waits / task", "cache_reuse.recomputed_after_wait_per_task", "int"),
-    ("   subagents' first prompt already cached", "cache_reuse.subagent_first_call_hit", "pct"),
     ("Conclusion", None, ""),
+    ("   agent time per task (s)", "agent_time_s_per_task", ""),
     ("   GPU-hours per solved task", "gpu_hours_per_solved", ""),
     ("   solved tasks per GPU-hour", "solved_per_gpu_hour", ""),
     ("   tokens per task", "tokens_per_task", "int"),
@@ -498,6 +602,10 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
     if cmp:
         d = cmp.get("accuracy_delta")
         parts = [f"accuracy {d * 100:+.1f} pp" if d is not None else "accuracy -"]
+        for key, label in (("speedup", "speedup"), ("kv_memory_ratio", "KV memory-time"),
+                           ("speedup_per_memory", "speedup per memory")):
+            v = cmp.get(key)
+            parts.append(f"{label} {v:.2f}x" if v is not None else f"{label} -")
         for key, label in (("kv_token_s_per_task_change", "KV demand per task"),
                            ("gpu_hours_per_task_change", "GPU-hours per task"),
                            ("tokens_per_task_change", "tokens per task"),
@@ -508,5 +616,5 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
     return "\n".join(lines)
 
 
-__all__ = ["agent_interval_ms", "cache_reuse", "compare", "demand_curve", "format_report", "job_from_results", "job_metrics",
+__all__ = ["agent_interval_ms", "cache_reuse", "compare", "multi_agent", "demand_curve", "format_report", "job_from_results", "job_metrics",
            "kv_demand", "kv_holds", "load_rows", "task_metrics"]

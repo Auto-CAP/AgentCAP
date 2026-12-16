@@ -92,25 +92,25 @@ machine. They need request times and tokens (`results.jsonl`) and the engine's
 `/metrics`, and no kernel traces. The code is in `agent_cap/metrics` and the
 command is `python -m agent_cap.metrics`.
 
-### At a glance: metrics for multi-agent coding
+### At a glance: multi-agent metrics
 
-Six metrics for a coding task (NL2Repo) run by one agent and by a team (a DSH
-lead with teammates) on the same machine. Each says what the agents occupy on
-the GPU, comes from prior work, and is printed by
-`python -m agent_cap.metrics report` (job, against the single agent) or
-`subagents` (per agent).
+Six metrics that exist only when several agents work on a task: a DSH lead and
+its teammates, subagents, a planner and its executor. They come from
+`python -m agent_cap.metrics report` (section "Multi-agent", and the line
+comparing with the single agent on the same tasks) and `subagents` (per agent).
+Each follows prior work and says something about the machine.
 
-| # | Metric | What it measures on the machine | What people learn | Prior work |
+| # | Metric | What it measures | What people learn | Prior work |
 |---|---|---|---|---|
-| 1 | **KV memory-time per task, per agent** (context tokens × seconds kept) | The GPU memory each agent occupies, and for how long | What an agent occupies is memory over time, not compute; and which agent holds it (the lead or the workers) | [12] stalled agents' caches idle in GPU memory; [4] keeping suspended KV costs 41% goodput |
-| 2 | **Share of that memory held while waiting**, on tools vs on other agents | Memory held with nothing computed; the part only a team has (waiting on each other) | How much of a coding agent's GPU memory is idle, and how much of that idle memory the team's coordination adds | [12]; [14] interceptions waste GPU resources; [2] most of the task runs outside the model |
-| 3 | **Context still cached after a wait**, by wait length and kind; tokens recomputed per task | Whether the engine kept an agent's prefix until it came back, or evicted it and had to recompute | How long a waiting agent's context survives on this machine, and what longer waits in a team cost in recomputation | [13] LRU evicts agents' KV shortly before reuse; [14] recomputing contexts is 37-40% of forward time; [4] resuming without KV is ~10x slower; [15] |
-| 4 | **Subagents' first prompt already cached** | How much of a teammate's first prompt (task spec, system prompt) the engine already held from the others | How much of the team's extra memory is offset by shared prefixes | [6] collective KV sharing cuts per-agent KV up to 17.5x; [3] coding agents' prefix-cache hits are high but imperfect |
-| 5 | **Parallelism and estimated GPU share per agent** (requests in flight at once; batched-with) | Whether teammates' requests reach the engine together, so it can batch them | Whether the team's parallelism turns into better GPU use, or the agents take turns | [7] sibling requests rarely overlap in production |
-| 6 | **GPU-hours and KV memory-time per solved task**, team against single agent | The machine's cost of a solved task | Whether multi-agent coding is worth the machine | [11] report accuracy with cost; [9] charge failed attempts to the goal; [8] compare at equal budgets |
+| 1 | **Agents alive vs agents in a model call** (time-averaged per task; share of alive time not in a call) | An agent is alive, and its context must be kept, from its first request to its last. Memory follows alive agents, compute follows agents in a call | How many contexts a team keeps on the GPU for each one it actually computes with: the gap is memory a team holds that a single agent does not | [12] caches of stalled agents idle in GPU memory; [13] agents' KV is evicted shortly before their next turn |
+| 2 | **KV held while waiting on other agents** (share of the team's KV memory-time) | Memory held by agents blocked on other agents (a lead in `wait_agent`, a planner waiting for its executor) | The memory cost of coordination itself, which a single agent never pays | [12]; [4] keeping suspended KV costs 41% of serving goodput |
+| 3 | **GPU work spent on coordination** (prompt tokens computed plus tokens generated in spawning, waiting, delegating and merging calls, over all) | How much of the team's GPU work goes into managing the team rather than the task | Whether coordination is a small tax or a large share of what the machine computes | [16] multi-agent overhead on tool-heavy tasks; [8] at equal token budgets a single agent matches the team |
+| 4 | **Call time with two or more agents in flight** | When the engine can batch the team's agents together | Whether the team's parallelism reaches the GPU, or its agents take turns | [7] sibling agent requests rarely overlap in production |
+| 5 | **Subagents' first prompt already cached**, and tokens computed for it | How much of a teammate's first prompt (task spec, system prompt) the engine holds from the others, and how much it computes again | How much of the team's extra context is shared rather than duplicated | [6] collective KV sharing cuts per-agent KV up to 17.5x; [13] |
+| 6 | **Speedup per memory**: (single agent's time per task / the team's) / (the team's KV memory-time per task / the single agent's) | What the team's parallelism buys in task time for each unit of extra GPU memory it holds | Whether going multi-agent is a good trade on a fixed machine (above 1: faster than it is memory-hungry) | [16]; [11] report accuracy together with cost |
 
-The claim below ties them together. Request duty (GAR), MFU and KV-cache usage
-come from the same report as context.
+The sections below give the claim these metrics test, the definitions, and how
+they relate to the engine's own counters.
 
 ### The claim
 
@@ -321,6 +321,10 @@ agent of the task has a model request in flight.
 | Context still cached after a wait | ratio | For consecutive requests of one agent: `min(cached tokens, previous prompt) / previous prompt`, summed over waits; by wait length (<10s, 10s-1min, 1-5min, >5min) and by what the agent waited on. The previous prompt is a prefix of the next one, so this is the share of the agent's context the engine kept. Context compaction makes it look lower | `results.jsonl` (cached tokens: vLLM `--enable-prompt-tokens-details`) |
 | Context recomputed after waits | tokens/task | `previous prompt − kept`, summed over waits | `results.jsonl` |
 | Subagents' first prompt already cached | ratio | Cached tokens over prompt tokens of the first request of every agent but the task's first: what it found cached from the others | `results.jsonl` |
+| Agents alive, agents in a model call | agents | Per task with several agents: sum over agents of (last request end − first request start), and of time with one of its requests in flight, each divided by the task's span; averaged over tasks by time | `results.jsonl` |
+| GPU work spent on coordination | ratio | `(prompt − cached) + generated` tokens of coordinating requests over all requests. A request coordinates if it calls a coordination tool (`spawn_teammate`, `wait_agent`, `send_message`, `Task`, ...), comes from a coordinating role (planner, supervisor, lead, orchestrator), or calls no tool from an agent that delegates | `results.jsonl` |
+| Call time with 2+ agents in flight | ratio | Time with at least two of the task's requests in flight, over time with at least one | `results.jsonl` |
+| Speedup per memory | ratio | `(single agent's agent time per task / team's) / (team's KV memory-time per task / single agent's)`, on the same tasks | two `results.jsonl` |
 | Parallelism | requests | `Σ latency_s / Σ requests_s`: how many of a task's requests are in flight at once while any is. 1.0 for a single agent; above 1.0 only if agents call the model at the same time, which is when the engine can batch them [7] | `results.jsonl` |
 
 Notes:
@@ -352,6 +356,7 @@ Notes:
 13. Z. Pan et al. *KVFlow: Efficient Prefix Caching for Accelerating LLM-Based Multi-Agent Workflows.* NeurIPS 2025, [arXiv:2507.07400](https://arxiv.org/abs/2507.07400). LRU eviction often discards agents' KV caches shortly before their reuse; up to 1.83x (single workflow) and 2.19x (many concurrent workflows) speedup over SGLang.
 14. R. Abhyankar et al. *InferCept: Efficient Intercept Support for Augmented Large Language Model Inference.* ICML 2024, [arXiv:2402.01869](https://arxiv.org/abs/2402.01869). Interceptions (tool calls) waste GPU resources; recomputing already computed contexts takes 37-40% of model forwarding time; 1.6-2x serving throughput.
 15. Y. Ji. *Context Engineering for AI Agents: Lessons from Building Manus.* [Manus blog](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus), July 2025. KV-cache hit rate is the most important metric of a production agent; input:output tokens around 100:1.
+16. Y. Kim et al. *Towards a Science of Scaling Agent Systems.* [arXiv:2512.08296](https://arxiv.org/abs/2512.08296), Dec 2025 (v3 Apr 2026). Multi-agent performance depends on coordination, model capability and the task; tool-heavy tasks appear to incur multi-agent overhead.
 
 ---
 

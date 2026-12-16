@@ -260,3 +260,33 @@ def test_cache_reuse_after_waits_and_across_agents():
     assert c["resume_hit_by_role"] == {"lead": round(1200 / 2500, 4)}
     assert cache_reuse([team_row()])["reported"] is True
     assert cache_reuse([{"turn_stats": [req("a", 0, 1, 10, 0, 1)]}]) == {"reported": False}
+
+
+def test_multi_agent_only_metrics():
+    from agent_cap.metrics.team import multi_agent
+
+    row = {"task_id": "t", "turn_stats": [
+        dict(req("lead", 0, 1, 1000, 0, 10), tool_names=["spawn_teammate"]),
+        dict(req("worker1", 1, 2, 500, 300, 20), tool_names=["bash"]),
+        dict(req("worker1", 4, 1.5, 600, 500, 10), tool_names=[]),
+        dict(req("lead", 5, 1, 1100, 1000, 10), tool_names=["wait_agent"]),
+        dict(req("lead", 9, 1, 1200, 1100, 50), tool_names=[]),
+    ]}
+    m = multi_agent([row, {"task_id": "single", "turn_stats": [req("agent", 0, 1, 10, 0, 1)]}])
+    assert m["tasks"] == 1 and m["agents_per_task"] == 2
+    # alive: lead 0-10 s, worker1 1-5.5 s; in calls: lead 3 s, worker1 3.5 s; over a 10 s task
+    assert (m["agents_alive"], m["agents_in_calls"]) == (1.45, 0.65)
+    assert m["alive_but_not_in_calls"] == round(8 / 14.5, 4)
+    # coordination: lead's spawn, wait and closing call (it delegates): 1010 + 110 + 150 of 1600 tokens computed
+    assert m["coordination_work_share"] == round(1270 / 1600, 4)
+    assert m["overlap_share"] == round(0.5 / 6, 4)  # worker1 4-5.5 s and lead 5-6 s overlap 0.5 s
+    assert m["subagent_first_prompt_cached"] == 0.6 and m["subagent_first_prompt_computed_per_task"] == 200
+    assert multi_agent([{"turn_stats": [req("agent", 0, 1, 10, 0, 1)]}]) == {"tasks": 0}
+
+
+def test_compare_reports_speedup_per_memory():
+    team, base = job_metrics([team_row(agent_s=5.0)], gpus=1), job_metrics(single_rows(), gpus=1)
+    c = compare(team, base)
+    assert c["speedup"] == round(8.0 / 5.0, 3)
+    assert c["kv_memory_ratio"] == round(team["kv_token_s_per_task"] / base["kv_token_s_per_task"], 3)
+    assert c["speedup_per_memory"] == round(c["speedup"] / c["kv_memory_ratio"], 3)
