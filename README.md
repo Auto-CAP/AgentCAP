@@ -331,7 +331,7 @@ python -m agent_cap.agents --mock --strategy plan-execute --task "compute 1+1"
 | [docs/agents/extending.md](docs/agents/extending.md) | Recipes for custom strategies, protocols, tools, evaluators |
 | [docs/profiling.md](docs/profiling.md) | Kernel-level profiling (deferred): GPU kernels per task, role, request, prefill/decode |
 | [docs/metrics.md](docs/metrics.md) | Complete reference table of benchmark, TEAS, and GPU kernel profiling metrics |
-| [docs/multi_agent.md](docs/multi_agent.md) | Multi-agent coding on one GPU: what to show and the five metrics |
+| [docs/multi_agent.md](docs/multi_agent.md) | Multi-agent coding on one serving machine: what to show and the five metrics |
 | [docs/harbor.md](docs/harbor.md) | Any harness on Harbor (CAPAgent, DeepSeek Harness, Codex, Claude Code, ...): one set of flags, metering proxy, IMO-AnswerBench and NL2Repo, TEAS export |
 
 ## Citation

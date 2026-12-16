@@ -1,23 +1,26 @@
-# Multi-Agent Coding on One GPU
+# Multi-Agent Coding on One Serving Machine
 
 ## Setup
 
-One model, served by vLLM on one machine. The same NL2Repo tasks run twice:
+One model, served by one vLLM instance on one machine, e.g. Qwen3.8-27B-FP8 on
+2×H100 with tensor parallelism. All of that machine's GPUs serve the one
+model, and the metrics describe that machine as a whole. The same NL2Repo
+tasks run twice:
 
 * with a single agent;
 * with a team: a DSH lead that spawns teammates, or an agent with subagents.
 
 ## Question
 
-What does the team change on the GPU, compared with the single agent?
+What does the team change on the serving machine, compared with the single agent?
 
 ## What we want to show
 
-A team keeps several contexts in GPU memory, but few of them are computing at
-any moment. Its agents mostly wait, on tools and on each other, and they rarely
-call the model at the same time, so the engine cannot batch them. On one
-machine, a team therefore costs memory rather than compute. It is worth running
-only if its speedup and accuracy gain pay for that memory.
+A team keeps several contexts in the machine's GPU memory, but few of them are
+computing at any moment. Its agents mostly wait, on tools and on each other,
+and they rarely call the model at the same time, so the engine cannot batch
+them. On a given machine, a team therefore costs memory rather than compute.
+It is worth running only if its speedup and accuracy gain pay for that memory.
 
 The data may disagree. For example, teammates may often call the model
 together. Then the result is the opposite: the team uses the GPU better.
