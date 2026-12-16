@@ -20,14 +20,15 @@ team on NL2Repo: a DSH lead with teammates, or an agent with subagents.
 
 ## What we found
 
-* Teams pay off in accuracy. In AgentCAP, plan-execute raises MCP-Atlas
-  accuracy for every API model tested, by 4.1 to 16.5 points
-  ([FINDINGS.md](FINDINGS.md)). Those results count API cost, not what a team
-  does to the machine serving it.
-* In a coding team, the lead hands out work and then waits. A DSH lead calls
-  `spawn_teammate`, then blocks in `wait_agent` until its teammates report back,
-  while the teammates alternate model calls with `bash` and file writes. All
-  that time, the lead's context stays in the KV cache.
+In a DSH coding team:
+
+* Each teammate runs in its own session, with its own context, so a lead with
+  N teammates keeps up to N + 1 contexts in the KV cache.
+* The lead hands out work and then waits: it calls `spawn_teammate`, then
+  blocks in `wait_agent` until its teammates report back. All that time, its
+  context stays in the KV cache.
+* The teammates alternate model calls with `bash` and file writes, so they
+  also spend part of their time waiting, on tools.
 
 So the effects in prior work should show up in multi-agent coding, and we want
 to show them on NL2Repo:
