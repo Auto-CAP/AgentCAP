@@ -41,6 +41,52 @@ again. It shows whether waiting gets contexts evicted and recomputed [7] [8]. It
 needs vLLM's `--enable-prompt-tokens-details`; the `k8s/serve_*.yaml` configs
 set it.
 
+## Worked example
+
+All five metrics come from the per-call records in `results.jsonl`: each call's
+agent, start and end time, prompt tokens (and how many were cached), output
+tokens, and the tools it called. The numbers below are made up so they can be
+checked by hand; the tool reproduces them.
+
+**Team** (one task, 9 s). The lead spawns one worker and waits for it:
+
+| Time (s) | Lead | Worker |
+|---|---|---|
+| 0–1 | call: 950 prompt + 50 output tokens; calls `spawn_teammate`, `wait_agent` | – |
+| 1–3 | waits on the worker | call: 1,500 + 500; calls `bash` |
+| 3–6 | waits on the worker | `bash` runs |
+| 6–8 | waits on the worker | call: 2,500 (2,000 cached) + 500; reports back |
+| 8–9 | call: 1,100 (1,000 cached) + 100; merges | done |
+
+**Single agent** (same task, 12 s): calls at 0–1 s (900 + 100), 4–6 s
+(1,500 with 900 cached + 500) and 9–10 s (2,400 with 2,000 cached + 100),
+running `bash` in between.
+
+| # | Computation | Result |
+|---|---|---|
+| 1 | Alive: lead 0–9 s + worker 1–8 s = 16 s, over 9 s. Active: lead 2 s + worker 4 s = 6 s, over 9 s | 1.78 alive, 0.67 active |
+| 2 | An agent's context (prompt + output of its last call) is kept until its next call starts. Lead: 1,000 tokens × 8 s + 1,200 × 1 s = 9,200 token·s, of which 1,000 × 7 s = 7,000 while in `wait_agent`. Worker: 2,000 × 5 s + 3,000 × 2 s = 16,000 (6,000 of it while `bash` runs). Total 25,200 | 7,000 / 25,200 = 28% |
+| 3 | The calls (0–1, 1–3, 6–8, 8–9 s) never run at the same time | 0% |
+| 4 | GPU work = prompt tokens not cached + output tokens. Lead: 1,000 + 200 = 1,200. Worker: 2,000 + 1,000 = 3,000. The lead's calls spawn, wait on and merge the worker | 1,200 / 4,200 = 29% |
+| 5 | Single agent's memory-time: 1,000 × 4 s + 2,000 × 5 s + 2,500 × 1 s = 16,500. Speedup 12 / 9 = 1.33; memory 25,200 / 16,500 = 1.53× | 1.33 / 1.53 = 0.87 |
+
+So in this example the team is 1.33× faster but holds 1.53× the memory: it
+keeps 1.78 contexts while 0.67 compute, its calls never overlap, and 29% of
+its GPU work is coordination. It is worth running only if it solves more tasks.
+
+## Reading the result
+
+| # | Team costs memory, not compute | Team uses the GPU better |
+|---|---|---|
+| 1 | alive well above active | active close to alive |
+| 2 | large | near 0 |
+| 3 | low | high |
+| 4 | large | small |
+| 5 | below 1 | above 1 |
+
+`report` also prints the accuracy change. Below 1 on metric 5 with no accuracy
+gain means the team is not worth it on this machine.
+
 ## How to run
 
 ```bash
