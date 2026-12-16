@@ -30,6 +30,8 @@ In a DSH coding team:
 * The teammates alternate model calls with `bash` and file writes, so they
   also spend part of their time waiting, on tools.
 
+## Questions
+
 On NL2Repo we want to see which way each of these goes:
 
 1. **Memory vs compute.** Either the team keeps many contexts in GPU memory
@@ -47,20 +49,77 @@ On NL2Repo we want to see which way each of these goes:
 Prior work points to the first way for 1, 3 and 4 [1] [3] [4]. Question 2
 is specific to teams: prior work looks at agents waiting on tools.
 
+## What the answers are for
+
+1. **What limits how many teams one machine serves.** If memory, more KV
+   capacity raises the limit (FP8 KV cache, offloading KV to CPU memory, fewer
+   teammates), and faster compute does not.
+2. **Whether the engine should free a waiting lead's KV cache.** A wait on
+   another agent starts with a known tool call (`wait_agent`) and ends when a
+   teammate reports back, so the harness can tell the engine when to offload
+   the lead's context and when to bring it back [1] [6].
+3. **Whether more teammates fill the GPU.** If their calls do not overlap,
+   extra teammates add memory but no batching; throughput then has to come from
+   running more tasks at once.
+4. **What the team structure itself costs in compute**, i.e. how much shorter
+   hand-offs, fewer status messages or a prompt prefix shared by all teammates
+   could save.
+
 ## Metrics
 
-All are computed from the team's own `results.jsonl` (each model call's agent,
-start and end, tokens and tool calls); no single-agent run is needed.
+| # | Metric | Why this metric | Ref. |
+|---|---|---|---|
+| 1 | Active vs alive agents | Alive agents hold their context in GPU memory; active agents also use compute. The gap is memory without compute | [1] |
+| 2 | Memory idle while waiting on other agents | Memory that exists only because of the team: a single agent never waits on another agent | [1] [2] |
+| 3 | Overlap | Only calls that run at the same time can be batched | [3] |
+| 4 | Coordination share | Compute spent on coordination is not spent on the task | [4] [5] |
+| 5 | Context still cached after a wait (optional) | Shows whether waits get contexts evicted, so the GPU recomputes them | [6] [7] |
 
-| # | Metric | Definition | Why | Ref. |
-|---|---|---|---|---|
-| 1 | Active vs alive agents | Mean number of the task's agents with a model call running (*active*), and between their first and last call (*alive*: context kept in the KV cache) | Alive counts the contexts held in GPU memory, active those using compute; the gap is memory without compute | [1] |
-| 2 | Memory idle while waiting on other agents | Share of the team's KV memory-time (context tokens × seconds kept) held while an agent waits on another agent, i.e. its last call used `wait_agent`, `spawn_teammate`, ... | This memory exists only because of the team: a single agent never waits on another agent | [1] [2] |
-| 3 | Overlap | Share of model-call time in which two or more of the task's agents call the model at once | Only overlapping calls can be batched; without overlap the team's parallelism never reaches the GPU | [3] |
-| 4 | Coordination share | Share of GPU work (uncached prompt tokens + output tokens) in calls that spawn, wait on, message or merge other agents | Compute spent on coordination is not spent on the task | [4] [5] |
-| 5 | Context still cached after a wait (optional) | Share of an agent's previous prompt still cached when it calls again; needs vLLM's `--enable-prompt-tokens-details` | Shows whether waiting gets contexts evicted, so the GPU recomputes them | [6] [7] |
+## How we measure
 
-A worked example of each, by hand: [metrics.md §5](metrics.md#worked-example).
+1. Serve the model with vLLM and `--enable-prompt-tokens-details`, so each
+   response reports how many prompt tokens were cached. The
+   `k8s/serve_*.yaml` configs set it.
+2. Run the team on NL2Repo through Harbor with `--meter`:
+
+   ```bash
+   python -m agent_cap.harbor run --harness dsh --meter --ak teammates=2 \
+     --benchmark nl2repo --dataset datasets/nl2repo \
+     --model Qwen/Qwen3.8-27B-FP8 --base-url http://localhost:30000/v1
+   ```
+
+   The metering proxy records every model call: start time, duration, prompt
+   tokens, cached tokens, output tokens. DSH's session logs give, for each
+   call, the agent that made it and the tools it called. Both go into
+   `results.jsonl`, one entry per call in `turn_stats`.
+3. Compute the metrics:
+
+   ```bash
+   python -m agent_cap.metrics report --results results/harbor/<job>/results.jsonl --gpus 2
+   python -m agent_cap.metrics subagents --results results/harbor/<job>/results.jsonl
+   ```
+
+   `report` prints the metrics; `subagents` breaks them down per agent and
+   draws a timeline of one task. DSH runs made before tool names were recorded
+   need a re-export with `python -m agent_cap.harbor export`.
+
+## How each metric is computed
+
+For each model call *i* of a task: the agent that made it, its start *s* and
+end *e*, prompt tokens *p* (of which *c* cached), output tokens *o*, and the
+tools it called. *s′* is the start of the same agent's next call. Sums run over
+all tasks.
+
+| # | Metric | Computation |
+|---|---|---|
+| 1 | Active vs alive agents | *Alive* = Σ over agents (end of its last call − start of its first) ÷ task time. *Active* = Σ over agents (time its calls run) ÷ task time. Task time runs from the task's first call to its last |
+| 2 | Memory idle while waiting on other agents | After call *i*, the agent keeps *p* + *o* tokens until *s′* (for its last call, until *e*). Memory-time = Σ (*p* + *o*) × (*s′* − *s*). The wait from *e* to *s′* is on other agents if call *i* used a coordination tool (`wait_agent`, `spawn_teammate`, `send_message`, `Task`, ...) or no tool, otherwise on tools. Metric = Σ (*p* + *o*) × (*s′* − *e*) over waits on other agents ÷ memory-time |
+| 3 | Overlap | Time with two or more calls running ÷ time with at least one call running |
+| 4 | Coordination share | GPU work of a call = (*p* − *c*) + *o*. Coordination calls: those that use a coordination tool, or come from the lead (or a planner). Metric = their GPU work ÷ all GPU work |
+| 5 | Context still cached after a wait | For consecutive calls *i*, *j* of one agent: Σ min(*c* of *j*, *p* of *i*) ÷ Σ *p* of *i* |
+
+Each one worked out by hand on a small example:
+[metrics.md §5](metrics.md#worked-example).
 
 ## Conclusion to share
 
@@ -70,18 +129,6 @@ memory problem: offload or drop a waiting agent's context, and bring it back
 before the agent resumes [1] [2] [6]. If they go the second way, the team keeps
 the GPU busy and batched, and splitting a task across agents also makes better
 use of the machine. The NL2Repo numbers are pending.
-
-## How to run
-
-```bash
-python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl --gpus 2
-python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
-```
-
-`report` prints the metrics; `subagents` breaks them down per agent and draws a
-timeline of one task. Metrics 2 and 4 need the tool names each call made: DSH
-and CAPAgent record them, and DSH runs made before that need a re-export with
-`python -m agent_cap.harbor export`.
 
 ## References
 
