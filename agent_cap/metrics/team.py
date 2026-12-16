@@ -1,4 +1,4 @@
-"""Multi-agent metrics: what subagents and agent teams do to the machine serving the model.
+"""Multi-agent metrics: what a coding team does to the machine serving the model.
 
 One model, served on one machine. Run the same tasks with a single agent and
 with a multi-agent harness (subagents, a lead with teammates, plan-execute).
@@ -269,6 +269,7 @@ def multi_agent(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     coord_work = work = 0.0
     first_cached = first_input = 0.0
     agents = 0
+    cached_reported = False
     for row in rows:
         reqs = sorted(requests_of(row), key=lambda r: r["start"])
         roles = list(dict.fromkeys(r["role"] for r in reqs))
@@ -276,6 +277,7 @@ def multi_agent(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             continue
         tasks += 1
         agents += len(roles)
+        cached_reported = cached_reported or any(r["cached"] for r in reqs)
         t0, t1 = reqs[0]["start"], max(r["end"] for r in reqs)
         span += t1 - t0
         for role in roles:
@@ -310,8 +312,9 @@ def multi_agent(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "alive_but_not_in_calls": _ratio(alive - active, alive),
         "coordination_work_share": _ratio(coord_work, work),
         "overlap_share": _ratio(overlap, calls),
-        "subagent_first_prompt_cached": _ratio(first_cached, first_input),
-        "subagent_first_prompt_computed_per_task": _ratio(first_input - first_cached, tasks, 0),
+        # without cached tokens in the usage (vLLM --enable-prompt-tokens-details) these are unknown
+        "subagent_first_prompt_cached": _ratio(first_cached, first_input) if cached_reported else None,
+        "subagent_first_prompt_computed_per_task": _ratio(first_input - first_cached, tasks, 0) if cached_reported else None,
     }
 
 
@@ -530,45 +533,39 @@ def _fmt(v: Any, kind: str = "") -> str:
 
 REPORT = [
     ("accuracy", "accuracy", "pct"),
-    ("Multi-agent (tasks with several agents)", None, ""),
+    ("2. Contexts alive, few computing (tasks with several agents)", None, ""),
     ("   agents per task", "multi_agent.agents_per_task", ""),
     ("   agents alive (context kept), mean", "multi_agent.agents_alive", ""),
     ("   agents in a model call, mean", "multi_agent.agents_in_calls", ""),
     ("   alive agents' time not in a call", "multi_agent.alive_but_not_in_calls", "pct"),
     ("   KV held while waiting on other agents", "kv_waiting_agents_share", "pct"),
-    ("   GPU work spent on coordination", "multi_agent.coordination_work_share", "pct"),
+    ("3. Does the team's parallelism reach the GPU?", None, ""),
     ("   call time with 2+ agents in flight", "multi_agent.overlap_share", "pct"),
-    ("   subagents' first prompt already cached", "multi_agent.subagent_first_prompt_cached", "pct"),
-    ("   subagents' first prompt computed / task", "multi_agent.subagent_first_prompt_computed_per_task", "int"),
-    ("1. Compute is idle", None, ""),
-    ("   request duty (GAR)", "request_duty", "pct"),
-    ("   engine busy (requests running)", "engine_busy_fraction", "pct"),
-    ("   MFU", "mfu", "pct"),
-    ("   achieved TFLOPS per GPU", "achieved_tflops_per_gpu", ""),
-    ("2. Memory fills first", None, ""),
-    ("   KV-cache usage while serving, mean", "kv_usage_mean", "pct"),
-    ("   KV-cache usage while serving, p95", "kv_usage_p95", "pct"),
-    ("   time with KV cache >= 95% full", "kv_full_fraction", "pct"),
-    ("   preemptions per task", "preemptions_per_task", ""),
-    ("   prefix-cache hit rate (engine)", "engine_prefix_hit_rate", "pct"),
-    ("   recomputed prefill tokens / solved", "recomputed_prefill_per_solved", "int"),
-    ("3. Multi-agent: more KV, held while waiting", None, ""),
-    ("   KV demand per task (token-s)", "kv_token_s_per_task", "int"),
-    ("   KV demand per task (GB-s)", "kv_gb_s_per_task", ""),
+    ("   GPU work spent on coordination", "multi_agent.coordination_work_share", "pct"),
+    ("4. The cost is memory over time", None, ""),
+    ("   KV memory-time per task (token-s)", "kv_token_s_per_task", "int"),
+    ("   KV memory-time per task (GB-s)", "kv_gb_s_per_task", ""),
     ("   of which waiting on tools", "kv_waiting_tools_share", "pct"),
     ("   of which waiting on other agents", "kv_waiting_agents_share", "pct"),
-    ("   parallelism (requests in flight)", "parallelism", ""),
-    ("   input:output tokens", "io_ratio", ""),
-    ("4. Does the prefix cache survive the waits?", None, ""),
     ("   context still cached after a wait", "cache_reuse.resume_hit", "pct"),
     ("   ... after waiting on tools", "cache_reuse.resume_hit_by_wait_kind.tools", "pct"),
     ("   ... after waiting on other agents", "cache_reuse.resume_hit_by_wait_kind.agents", "pct"),
     ("   context recomputed after waits / task", "cache_reuse.recomputed_after_wait_per_task", "int"),
-    ("Conclusion", None, ""),
+    ("   subagents' first prompt already cached", "multi_agent.subagent_first_prompt_cached", "pct"),
+    ("   subagents' first prompt computed / task", "multi_agent.subagent_first_prompt_computed_per_task", "int"),
+    ("5. The trade (and 'vs baseline' below)", None, ""),
     ("   agent time per task (s)", "agent_time_s_per_task", ""),
+    ("   tokens per task", "tokens_per_task", "int"),
     ("   GPU-hours per solved task", "gpu_hours_per_solved", ""),
     ("   solved tasks per GPU-hour", "solved_per_gpu_hour", ""),
-    ("   tokens per task", "tokens_per_task", "int"),
+    ("Machine context (engine /metrics, if sampled)", None, ""),
+    ("   request duty (GAR)", "request_duty", "pct"),
+    ("   engine busy (requests running)", "engine_busy_fraction", "pct"),
+    ("   MFU", "mfu", "pct"),
+    ("   KV-cache usage while serving, p95", "kv_usage_p95", "pct"),
+    ("   preemptions per task", "preemptions_per_task", ""),
+    ("   prefix-cache hit rate (engine)", "engine_prefix_hit_rate", "pct"),
+    ("   input:output tokens", "io_ratio", ""),
 ]
 
 

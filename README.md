@@ -170,43 +170,36 @@ An agent can download a reference implementation from PyPI instead of writing
 one; scan trajectories before reporting NL2Repo results
 ([docs/harbor.md](docs/harbor.md#nl2repo)).
 
-### 9. Multi-agent metrics: what a multi-agent harness does to the machine
+### 9. Multi-agent metrics: what a coding team does to the machine
 
 One model on one machine: run the same tasks with a single agent and with a
-multi-agent harness (subagents, a team, plan-execute), and see what changes on
-the machine. Agents compute little but keep their contexts in the KV cache,
-also while waiting on tools and on each other. AgentCAP tests whether that
-memory, not compute, limits how many tasks the machine runs at once. Add
-`--engine-metrics` to any run above to record the engine's `/metrics` (KV-cache
-usage, preemptions, prefix-cache hits, FLOPs) during the run. Then compare the
-multi-agent run with the single agent:
+team (a DSH lead with teammates, or subagents). The metrics tell a story in
+four steps:
+
+1. **Contexts alive, few computing.** A team keeps several contexts alive, but
+   few of them are in a model call.
+2. **Parallelism.** Does the team's parallelism reach the GPU, or do the agents
+   take turns?
+3. **Memory over time.** The cost is KV memory held over time, much of it while
+   agents wait on tools and on each other.
+4. **The trade.** On a fixed machine, the team trades memory for speed:
+   speedup per memory.
 
 ```bash
 python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
   --baseline results/harbor/<single-agent job>/results.jsonl --gpus 1
-```
-
-To see how each subagent or teammate uses the GPU (time in calls, waiting on
-tools or on other agents, estimated GPU time, tokens, KV held, and a timeline
-of one task):
-
-```bash
 python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
 ```
 
-The full test runs both at increasing concurrency, and reports where throughput
-stops growing and what is full there:
+`report` prints the metrics of each step, and the comparison with the single
+agent. `subagents` breaks them down per agent and draws a timeline of one task.
+Start vLLM with `--enable-prompt-tokens-details` for cached tokens. Re-export
+older DSH runs with `python -m agent_cap.harbor export` to record their tool
+names.
 
-```bash
-MODEL=Qwen/Qwen3.8-27B-FP8 GPUS=1 TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 16" \
-  bash scripts/sweep_concurrency.sh
-```
-
-The sweep prints a verdict per configuration (memory-bound, compute-bound, or
-bound elsewhere) and draws four figures: throughput; KV usage against MFU; KV
-held per agent (in calls, waiting on tools, waiting on other agents); GPU-hours
-per solved task. The claim, the evidence, every metric
-and the references are in [docs/metrics.md §5](docs/metrics.md#5-multi-agent-metrics).
+The story, every metric with the prior work it follows, and a follow-up
+concurrency sweep (`scripts/sweep_concurrency.sh`, with `--engine-metrics`) are
+in [docs/metrics.md §5](docs/metrics.md#5-multi-agent-metrics).
 Kernel-level profiling (`python -m agent_cap.profiling`) is deferred; see
 [docs/profiling.md](docs/profiling.md).
 

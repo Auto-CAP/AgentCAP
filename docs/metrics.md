@@ -85,170 +85,112 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-One model, served on one machine. The same tasks run once with a single agent
-and once with a multi-agent harness: subagents, a lead with teammates, or
-plan-execute. These metrics show what the multi-agent harness does to that
-machine. They need request times and tokens (`results.jsonl`) and the engine's
-`/metrics`, and no kernel traces. The code is in `agent_cap/metrics` and the
-command is `python -m agent_cap.metrics`.
+One model, served on one machine. The same coding tasks (NL2Repo) run once with a
+single agent and once with a team: a DSH lead with teammates, or subagents.
+These metrics tell what the team does to the machine. They need request times,
+tokens and tool names (`results.jsonl`), and no kernel traces. The code is in
+`agent_cap/metrics`; the command is `python -m agent_cap.metrics`.
 
-### At a glance: multi-agent metrics
+### The story
 
-Six metrics that exist only when several agents work on a task: a DSH lead and
-its teammates, subagents, a planner and its executor. They come from
-`python -m agent_cap.metrics report` (section "Multi-agent", and the line
-comparing with the single agent on the same tasks) and `subagents` (per agent).
-Each follows prior work and says something about the machine.
+**A coding team on one GPU is a set of mostly idle contexts. It pays the
+machine in memory, not compute, and its parallelism rarely reaches the GPU. On a
+fixed machine, a team trades memory for speed, and the trade is not always
+worth it.**
 
-| # | Metric | What it measures | What people learn | Prior work |
-|---|---|---|---|---|
-| 1 | **Agents alive vs agents in a model call** (time-averaged per task; share of alive time not in a call) | An agent is alive, and its context must be kept, from its first request to its last. Memory follows alive agents, compute follows agents in a call | How many contexts a team keeps on the GPU for each one it actually computes with: the gap is memory a team holds that a single agent does not | [12] caches of stalled agents idle in GPU memory; [13] agents' KV is evicted shortly before their next turn |
-| 2 | **KV held while waiting on other agents** (share of the team's KV memory-time) | Memory held by agents blocked on other agents (a lead in `wait_agent`, a planner waiting for its executor) | The memory cost of coordination itself, which a single agent never pays | [12]; [4] keeping suspended KV costs 41% of serving goodput |
-| 3 | **GPU work spent on coordination** (prompt tokens computed plus tokens generated in spawning, waiting, delegating and merging calls, over all) | How much of the team's GPU work goes into managing the team rather than the task | Whether coordination is a small tax or a large share of what the machine computes | [16] multi-agent overhead on tool-heavy tasks; [8] at equal token budgets a single agent matches the team |
-| 4 | **Call time with two or more agents in flight** | When the engine can batch the team's agents together | Whether the team's parallelism reaches the GPU, or its agents take turns | [7] sibling agent requests rarely overlap in production |
-| 5 | **Subagents' first prompt already cached**, and tokens computed for it | How much of a teammate's first prompt (task spec, system prompt) the engine holds from the others, and how much it computes again | How much of the team's extra context is shared rather than duplicated | [6] collective KV sharing cuts per-agent KV up to 17.5x; [13] |
-| 6 | **Speedup per memory**: (single agent's time per task / the team's) / (the team's KV memory-time per task / the single agent's) | What the team's parallelism buys in task time for each unit of extra GPU memory it holds | Whether going multi-agent is a good trade on a fixed machine (above 1: faster than it is memory-hungry) | [16]; [11] report accuracy together with cost |
+**1. Coding agents are becoming teams.** Claude Code spawns subagents, and DSH
+runs a lead with teammates. The usual expectation is that parallel agents
+finish sooner and use the GPU better. The question: on the same model and the
+same machine, what changes on the GPU when one agent becomes a team?
 
-The sections below give the claim these metrics test, the definitions, and how
-they relate to the engine's own counters.
+**2. A team keeps several contexts alive, but few of them compute.**
 
-### The claim
+* An agent is alive from its first model request to its last, and its context
+  must stay in the KV cache all that time. A team has several agents alive, but
+  at any moment few of them are in a model call.
+* The rest wait: workers on their own tools (shell, tests), the lead in
+  `wait_agent` on its workers. A single agent never waits on another agent.
 
-**On one machine serving one model, a multi-agent harness costs the machine
-capacity through memory, not compute. Its agents hold more KV cache than a
-single agent does, much of it while waiting on tools and on each other. That,
-not GPU compute, limits how many tasks the machine can run at once.** The
-harness is worth it on that machine only if its accuracy gain pays for the
-capacity it takes.
+*Shown by:* agents alive vs agents in a model call; share of alive time not in a
+call; KV held while waiting on other agents.
+*Prior work:* caches of agents stalled on long function calls sit idle in GPU
+memory [12].
 
-A multi-agent harness differs from a single agent on the machine in three ways:
+**3. The team's parallelism rarely reaches the GPU.**
 
-1. **More contexts.** Each agent keeps its own context in the KV cache. A shared
-   prefix (the same task spec, the same system prompt) is cached once, so k
-   agents cost less than k times one.
-2. **Waiting on each other.** A single agent only waits on tools. In a
-   multi-agent harness, agents also wait on other agents (a lead on its
-   teammates, a planner on its executor). Their contexts stay resident all the
-   while, with nothing computed.
-3. **Requests that can batch.** Agents working at the same time send requests
-   the engine can batch, which uses the GPU better. That only happens if their
-   requests actually overlap.
+* Teammates seldom call the model at the same moment, so the engine seldom
+  batches them; in production, sibling agent requests rarely overlap [7].
+* Part of what the GPU computes goes into running the team itself: spawning,
+  waiting, delegating and merging. Multi-agent systems incur overhead on
+  tool-heavy tasks [16], and a single agent matches them at equal token budgets
+  [8].
 
-Why this claim:
+*Shown by:* call time with two or more agents in flight; GPU work spent on
+coordination.
 
-* **The premise holds for agents in general.** Agents spend most of their time
-  outside the model [1] [2] [3]. Each call re-reads a growing transcript:
-  AgentCARD's executor reads about 200 times more input tokens than the planner
-  emits (Appendix B.3). Those tokens are KV cache that must stay resident
-  between calls, or be recomputed.
-* **Recent work shows the costs separately, on other workloads:**
-  * keeping a waiting agent's KV cache costs serving capacity, and dropping it
-    costs recomputation [4]; in multi-agent applications, caches of agents
-    stalled on long function calls sit idle in GPU memory, and contention
-    evicts critical agents' caches [12];
-  * cache pressure can collapse serving [5];
-  * capping the cache raises the energy per completed agent task [10];
-  * multi-agent workloads strain KV storage, and sharing context across agents
-    relieves it [6];
-  * in production, sibling agent requests rarely overlap [7].
+**4. So the team's cost on the machine is memory over time.**
 
-  Nobody has measured, on the same tasks and the same machine, what switching
-  from a single agent to a multi-agent harness does to it, nor how much KV is
-  held while agents wait on each other rather than on tools.
-* **It can fail.** If throughput stops growing because compute is saturated, or
-  while both memory and compute have room, the claim is wrong, and the sweep
-  says so.
+* Idle contexts occupy KV cache that other tasks could use. When memory is
+  short they are evicted and recomputed on return: LRU eviction discards
+  agents' KV shortly before reuse [13], recomputing contexts takes 37-40% of
+  forward time [14], and resuming without KV is nearly 10x slower [4].
+* Shared prefixes offset part of it: a teammate's first prompt (task spec,
+  system prompt) may already be cached from the lead [6].
 
-**Two kinds of workload.**
+*Shown by:* KV memory-time per task, and how much of it is held while waiting;
+context still cached after a wait, and tokens recomputed; subagents' first
+prompt already cached.
 
-* **Tool-heavy tasks (NL2Repo).** The GPU computes little, and the KV cache is
-  held mostly while agents wait. This is where the claim should show most
-  clearly.
-* **Reasoning-heavy tasks (IMO-AnswerBench).** Agents spend their time in long
-  generations and their tools return quickly, so the engine stays busy and
-  little KV is held while waiting. MFU is low here too, because decoding is
-  bound by memory bandwidth, not compute, so judge idleness by the engine busy
-  fraction.
+**5. On a fixed machine, a team trades memory for speed.**
 
-The contrast between the two shows how much of the multi-agent cost comes from
-waiting.
+* Speedup per memory compares what the team gains in task time with the extra
+  KV memory-time it holds. For example, 1.2x faster for 2.5x the memory means
+  the machine serves fewer tasks at once. The team is then worth it only if its
+  accuracy gain pays for that [11].
+* The levers are on the memory side:
+  * offload or compact the lead's context while it waits;
+  * share the task prefix across subagents;
+  * keep subagents in step so their calls batch;
+  * or run a single agent.
 
-### The test
+*Shown by:* speedup, KV memory-time ratio and speedup per memory against the
+single agent; accuracy difference; GPU-hours per solved task.
 
-Run the same tasks as a single agent and as a team, on the same engine, at
-increasing concurrency, and record the engine's `/metrics` during every run:
+**If the data disagree, the story changes, and that is worth telling too.** For
+example, if teammates do call the model together (much call time with two or
+more agents in flight), the story becomes "teams fill the GPU".
 
-```bash
-MODEL=Qwen/Qwen3.8-27B-FP8 BASE_URL=http://localhost:30000/v1 GPUS=2 PEAK_TFLOPS=1979 \
-TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 16" bash scripts/sweep_concurrency.sh
-```
+### The metrics of the story
 
-**Engine flags.** Start vLLM with `--enable-prompt-tokens-details` (cached
-tokens) and, where the version has it, `--enable-mfu-metrics` (FLOPs).
-`PEAK_TFLOPS` is the GPU's dense peak at the GEMM precision: H100 SXM 1979 for
-FP8, 989 for BF16.
+`python -m agent_cap.metrics report --results <team>/results.jsonl --baseline <single>/results.jsonl`
+prints them in this order. The section numbers match the steps above.
 
-**What the script runs.** Every configuration at every concurrency, with
-`--engine-metrics`, then `python -m agent_cap.metrics sweep --plot`. That
-writes:
+| Step | Metric | Report line | Prior work |
+|---|---|---|---|
+| 2 | Agents alive vs agents in a model call (time-averaged per task) | `agents alive`, `agents in a model call` | [12] |
+| 2 | Share of alive agents' time not in a call | `alive agents' time not in a call` | [12] |
+| 2 | KV held while waiting on other agents (share of KV memory-time) | `KV held while waiting on other agents` | [12] [4] |
+| 3 | Call time with two or more agents in flight | `call time with 2+ agents in flight` | [7] |
+| 3 | GPU work spent on coordination (computed prompt plus generated tokens of coordinating calls) | `GPU work spent on coordination` | [16] [8] |
+| 4 | KV memory-time per task (context tokens × seconds kept), held while waiting on tools / on agents | `KV memory-time per task`, `of which waiting on ...` | [12] [14] |
+| 4 | Context still cached after a wait (by wait length and kind); tokens recomputed after waits | `context still cached after a wait`, `context recomputed after waits` | [13] [14] [4] [15] |
+| 4 | Subagents' first prompt already cached; tokens computed for it | `subagents' first prompt ...` | [6] [13] |
+| 5 | Speedup, KV memory-time ratio, speedup per memory; accuracy difference | `this job vs baseline` | [16] [11] |
+| 5 | GPU-hours per solved task | `GPU-hours per solved task` | [11] [9] |
 
-* `results/harbor/sweep-<stamp>.csv` and `.json`;
-* the figure `sweep-<stamp>.png` (needs `pip install matplotlib`, or the `viz` extra).
+`python -m agent_cap.metrics subagents` draws steps 2 to 4 for each agent (see
+[How each agent uses the GPU](#how-each-agent-uses-the-gpu)). Definitions are in
+[Definitions](#definitions).
 
-The commands, for single jobs and for runs started by other scripts:
+**Requirements.**
 
-```bash
-# the evidence for one job, against the single agent on the same tasks
-python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
-  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 2 --peak-tflops 1979
-
-# record the engine's /metrics next to a job started by another script; stop with Ctrl-C
-python -m agent_cap.metrics sample --url http://localhost:30000 --out results/harbor/<job>/engine_metrics.jsonl
-
-# summarise a sweep, and redraw its figure
-python -m agent_cap.metrics sweep --results results/harbor/sweep-*-c*-<stamp>/results.jsonl --gpus 2 --plot
-python -m agent_cap.metrics plot --sweep results/harbor/sweep-<stamp>.json
-```
-
-### The evidence
-
-| # | Evidence | Measured by | Supports the claim if | Refutes it if |
-|---|---|---|---|---|
-| 1 | Compute is idle | MFU, engine busy fraction, request duty (GAR) | MFU stays well below 50% at every concurrency | MFU approaches its practical peak (about 50% or more) |
-| 2 | Memory fills first | at the saturation point: KV-cache usage p95, preemptions per task; across concurrency: engine prefix-cache hit rate, recomputed prefill per solved task | throughput stops growing where KV usage reaches about 90% or preemptions start, while MFU is still low; hit rate falls and recomputed prefill rises with concurrency | throughput stops growing with KV usage well below 90% and no preemptions |
-| 3 | The multi-agent harness needs more KV | KV demand per task against the single agent's; its share held while waiting on tools and on other agents, per agent; parallelism; peak KV demand against the engine's KV capacity | the multi-agent KV demand per task is higher, a visible part is held while agents wait on each other, and it saturates at a lower concurrency | its KV demand per task is no higher than the single agent's |
-| C | Conclusion | tasks per GPU-hour and GPU-hours per solved task against concurrency, single agent and multi-agent | the multi-agent curve flattens earlier: the machine runs fewer tasks at once; the harness is worth it only where its accuracy gain outweighs that [8] [9] [11] | |
-
-The sweep's verdict per configuration applies these rules at the **saturation
-point**, the lowest concurrency whose tasks per GPU-hour reach 90% of the best:
-
-* **memory-bound:** KV p95 ≥ 0.9 or preemptions, with MFU < 0.5 (without MFU:
-  the engine is idle part of the time);
-* **compute-bound:** MFU ≥ 0.5 without full memory;
-* **bound elsewhere:** neither;
-* **not saturated:** throughput still grows at the highest concurrency run.
-
-The thresholds are choices, printed with the numbers so they can be checked.
-
-**If the claim fails.**
-
-* **Bound elsewhere** points at the host: tools, sandbox CPU and memory. On the
-  host side, memory, not CPU, limits how many coding agents run at once [2].
-* **Compute-bound** means batching more requests per step is the lever, not
-  memory.
-
-Either outcome is worth reporting.
-
-### The figure
-
-`sweep --plot` draws one panel per step of the argument:
-
-| Panel | Shows | What to look for |
-|---|---|---|
-| (a) Throughput | Tasks per GPU-hour against concurrency, one line per configuration; the saturation point circled with its verdict | Where each line flattens; the team flattening at a lower concurrency |
-| (b) Memory fills, compute stays idle | KV-cache usage p95 (solid) and MFU (dashed) against concurrency, on one percentage axis | KV reaching the 90% line where (a) flattens, while MFU stays low |
-| (c) Who holds the KV cache, and while doing what | KV demand per task for each configuration (at its lowest concurrency), split by agent; plain while in a model call, `////` while waiting on tools, `xxxx` while waiting on other agents | The multi-agent bar being longer, and how much of it is `xxxx`: memory held only because agents wait on each other |
-| (d) Cost per solved task | GPU-hours per solved task against concurrency | The team's floor being higher, unless its accuracy gain closes the gap |
+* **Tool names:** waits and coordination are classified from the tools each
+  request called. DSH and CAPAgent record them; re-export DSH runs made before
+  that with `python -m agent_cap.harbor export`.
+* **Cached tokens:** start vLLM with `--enable-prompt-tokens-details` (cached
+  tokens in the usage).
+* **Comparable runs:** the single agent and the team run the same tasks on the
+  same engine.
 
 ### How each agent uses the GPU
 
@@ -299,7 +241,92 @@ What to read from it:
 Without tool names, a wait counts as waiting on other agents while another
 agent of the task has a model request in flight.
 
-### The metrics
+### Follow-up: does that memory limit the machine?
+
+Step 4 says idle contexts take memory. Whether that memory, rather than
+compute, limits how many tasks the machine runs at once is tested by running the
+single agent and the team at increasing concurrency, with the engine's own
+counters (`/metrics`) recorded. This also provides the machine context in the
+report (request duty, engine busy fraction, MFU, KV-cache usage, preemptions).
+
+#### The sweep
+
+Run the same tasks as a single agent and as a team, on the same engine, at
+increasing concurrency, and record the engine's `/metrics` during every run:
+
+```bash
+MODEL=Qwen/Qwen3.8-27B-FP8 BASE_URL=http://localhost:30000/v1 GPUS=2 PEAK_TFLOPS=1979 \
+TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 16" bash scripts/sweep_concurrency.sh
+```
+
+**Engine flags.** Start vLLM with `--enable-prompt-tokens-details` (cached
+tokens) and, where the version has it, `--enable-mfu-metrics` (FLOPs).
+`PEAK_TFLOPS` is the GPU's dense peak at the GEMM precision: H100 SXM 1979 for
+FP8, 989 for BF16.
+
+**What the script runs.** Every configuration at every concurrency, with
+`--engine-metrics`, then `python -m agent_cap.metrics sweep --plot`. That
+writes:
+
+* `results/harbor/sweep-<stamp>.csv` and `.json`;
+* the figure `sweep-<stamp>.png` (needs `pip install matplotlib`, or the `viz` extra).
+
+The commands, for single jobs and for runs started by other scripts:
+
+```bash
+# the evidence for one job, against the single agent on the same tasks
+python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
+  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 2 --peak-tflops 1979
+
+# record the engine's /metrics next to a job started by another script; stop with Ctrl-C
+python -m agent_cap.metrics sample --url http://localhost:30000 --out results/harbor/<job>/engine_metrics.jsonl
+
+# summarise a sweep, and redraw its figure
+python -m agent_cap.metrics sweep --results results/harbor/sweep-*-c*-<stamp>/results.jsonl --gpus 2 --plot
+python -m agent_cap.metrics plot --sweep results/harbor/sweep-<stamp>.json
+```
+
+#### What the sweep shows
+
+| # | Evidence | Measured by | Supports the claim if | Refutes it if |
+|---|---|---|---|---|
+| 1 | Compute is idle | MFU, engine busy fraction, request duty (GAR) | MFU stays well below 50% at every concurrency | MFU approaches its practical peak (about 50% or more) |
+| 2 | Memory fills first | at the saturation point: KV-cache usage p95, preemptions per task; across concurrency: engine prefix-cache hit rate, recomputed prefill per solved task | throughput stops growing where KV usage reaches about 90% or preemptions start, while MFU is still low; hit rate falls and recomputed prefill rises with concurrency | throughput stops growing with KV usage well below 90% and no preemptions |
+| 3 | The multi-agent harness needs more KV | KV demand per task against the single agent's; its share held while waiting on tools and on other agents, per agent; parallelism; peak KV demand against the engine's KV capacity | the multi-agent KV demand per task is higher, a visible part is held while agents wait on each other, and it saturates at a lower concurrency | its KV demand per task is no higher than the single agent's |
+| C | Conclusion | tasks per GPU-hour and GPU-hours per solved task against concurrency, single agent and multi-agent | the multi-agent curve flattens earlier: the machine runs fewer tasks at once; the harness is worth it only where its accuracy gain outweighs that [8] [9] [11] | |
+
+The sweep's verdict per configuration applies these rules at the **saturation
+point**, the lowest concurrency whose tasks per GPU-hour reach 90% of the best:
+
+* **memory-bound:** KV p95 ≥ 0.9 or preemptions, with MFU < 0.5 (without MFU:
+  the engine is idle part of the time);
+* **compute-bound:** MFU ≥ 0.5 without full memory;
+* **bound elsewhere:** neither;
+* **not saturated:** throughput still grows at the highest concurrency run.
+
+The thresholds are choices, printed with the numbers so they can be checked.
+
+**If the claim fails.**
+
+* **Bound elsewhere** points at the host: tools, sandbox CPU and memory. On the
+  host side, memory, not CPU, limits how many coding agents run at once [2].
+* **Compute-bound** means batching more requests per step is the lever, not
+  memory.
+
+Either outcome is worth reporting.
+
+#### The sweep's figure
+
+`sweep --plot` draws one panel per step of the argument:
+
+| Panel | Shows | What to look for |
+|---|---|---|
+| (a) Throughput | Tasks per GPU-hour against concurrency, one line per configuration; the saturation point circled with its verdict | Where each line flattens; the team flattening at a lower concurrency |
+| (b) Memory fills, compute stays idle | KV-cache usage p95 (solid) and MFU (dashed) against concurrency, on one percentage axis | KV reaching the 90% line where (a) flattens, while MFU stays low |
+| (c) Who holds the KV cache, and while doing what | KV demand per task for each configuration (at its lowest concurrency), split by agent; plain while in a model call, `////` while waiting on tools, `xxxx` while waiting on other agents | The multi-agent bar being longer, and how much of it is `xxxx`: memory held only because agents wait on each other |
+| (d) Cost per solved task | GPU-hours per solved task against concurrency | The team's floor being higher, unless its accuracy gain closes the gap |
+
+### Definitions
 
 | Metric | Unit | Definition | Source |
 |---|---|---|---|
