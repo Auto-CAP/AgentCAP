@@ -186,6 +186,14 @@ python -m agent_cap.metrics report --results results/harbor/<team job>/results.j
   --baseline results/harbor/<single-agent job>/results.jsonl --gpus 1
 ```
 
+To see how each subagent or teammate uses the GPU (time in calls, waiting on
+tools or on other agents, estimated GPU time, tokens, KV held, and a timeline
+of one task):
+
+```bash
+python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
+```
+
 The full test runs both at increasing concurrency, and reports where throughput
 stops growing and what is full there:
 

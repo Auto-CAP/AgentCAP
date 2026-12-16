@@ -188,6 +188,10 @@ def read_sessions(sessions_root: Path) -> List[Dict[str, Any]]:
                 if isinstance(content, list):  # fall back to content parts if present
                     blocks = blocks or content
                 n_tools = sum(1 for b in blocks if isinstance(b, dict) and b.get("type") in ("tool-call", "toolCall"))
+                named = content if isinstance(content, list) else blocks
+                tool_names = [str(b.get("name") or b.get("toolName")) for b in named
+                              if isinstance(b, dict) and b.get("type") in ("tool-call", "toolCall")
+                              and (b.get("name") or b.get("toolName"))]
                 record["requests"].append({
                     "start_ms": start,
                     "input_tokens": _usage_value(usage, "inputTokens", "input_tokens"),
@@ -198,6 +202,7 @@ def read_sessions(sessions_root: Path) -> List[Dict[str, Any]]:
                     "decode_s": max(0.0, (last - first) / 1000.0) if first is not None and last is not None else 0.0,
                     "latency_s": max(0.0, (end - start) / 1000.0) if end is not None and start is not None else 0.0,
                     "num_tool_calls": n_tools,
+                    "tool_names": tool_names,
                 })
                 pending_start = None
             elif kind == "tool/call":
@@ -210,6 +215,15 @@ def read_sessions(sessions_root: Path) -> List[Dict[str, Any]]:
                     record["members"][str(member["id"])] = str(member.get("name") or member["id"])
         sessions.append(record)
     return sessions
+
+
+def tool_names_by_request(sessions_root: Path) -> Dict[tuple, List[str]]:
+    """(start_ms, input_tokens, output_tokens) -> tool names, for every request in the session logs."""
+    out: Dict[tuple, List[str]] = {}
+    for session in read_sessions(sessions_root):
+        for req in session["requests"]:
+            out[(req["start_ms"], req["input_tokens"], req["output_tokens"])] = list(req.get("tool_names") or [])
+    return out
 
 
 def sessions_to_row(
@@ -263,6 +277,7 @@ def sessions_to_row(
                 "ttft_s": round(req["ttft_s"], 6),
                 "decode_s": round(req["decode_s"], 6),
                 "num_tool_calls": req["num_tool_calls"],
+                "tool_names": req.get("tool_names") or [],
             })
     turn_stats.sort(key=lambda r: (r["start_ms"] is None, r["start_ms"] or 0))
     total = {k: sum(u[k] for u in per_role.values()) for k in (
@@ -568,4 +583,4 @@ def _trial_task_id(logs_dir: Path) -> str:
     return trial.rsplit("__", 1)[0] if "__" in trial else trial
 
 
-__all__ = ["DSHAgent", "build_profile", "read_sessions", "sessions_to_row", "DSH_VERSION", "PROTOCOLS"]
+__all__ = ["DSHAgent", "build_profile", "read_sessions", "sessions_to_row", "tool_names_by_request", "DSH_VERSION", "PROTOCOLS"]

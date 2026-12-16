@@ -2,6 +2,7 @@
 
   sample   record a vLLM engine's /metrics to JSONL during a run started elsewhere
   report   the evidence for one job (single agent or team), optionally against a baseline
+  subagents  how each agent of a task uses the GPU: calls, waits, GPU time, tokens, KV (with figures)
   sweep    a concurrency sweep: saturation point and what limits it, per configuration
   plot     the four figures of the argument from a sweep
 """
@@ -80,6 +81,32 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_subagents(args: argparse.Namespace) -> int:
+    from agent_cap.metrics.subagents import agent_usage, format_usage, pick_task, plot_timeline, plot_usage
+    from agent_cap.metrics.team import load_rows
+
+    rows = load_rows(Path(args.results))
+    usage = agent_usage(rows)
+    print(format_usage(usage))
+    out_dir = Path(args.out_dir) if args.out_dir else Path(args.results).parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "subagents.json").write_text(json.dumps(usage, indent=1), encoding="utf-8")
+    print(f"metrics: {out_dir / 'subagents.json'}")
+    if args.no_plot:
+        return 0
+    try:
+        print(f"figure: {plot_usage(usage, out_dir / 'subagents.png')}")
+        i = pick_task(rows, args.task)
+        if i is None:
+            print(f"no task {args.task!r} with timed requests", file=sys.stderr)
+        else:
+            name = str(rows[i].get("harbor_trial") or rows[i].get("task_id") or i)
+            print(f"timeline: {plot_timeline(rows[i], out_dir / f'timeline_{name}.png')}")
+    except ImportError:
+        print("figures: skipped (pip install matplotlib)", file=sys.stderr)
+    return 0
+
+
 def cmd_plot(args: argparse.Namespace) -> int:
     from agent_cap.metrics.plots import plot_from_file
 
@@ -117,6 +144,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plot", action="store_true", help="also draw the figures (needs matplotlib)")
     _engine_opts(p)
     p.set_defaults(func=cmd_sweep)
+
+    p = sub.add_parser("subagents", help="how each agent of a task (subagent, teammate, role) uses the GPU")
+    p.add_argument("--results", required=True, help="results.jsonl")
+    p.add_argument("--task", help="task id or trial to draw a timeline for (default: the one with most agents)")
+    p.add_argument("--out-dir", help="default: beside --results")
+    p.add_argument("--no-plot", action="store_true")
+    p.set_defaults(func=cmd_subagents)
 
     p = sub.add_parser("plot", help="figures from a sweep's .json")
     p.add_argument("--sweep", required=True)

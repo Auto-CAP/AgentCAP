@@ -63,16 +63,20 @@ def merge(intervals: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
 
 
 def requests_of(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """The row's timed requests: role, start/end (ms), input/cached/output tokens."""
+    """The row's timed requests: role, start/first-token/end (ms), input/cached/output tokens."""
     out = []
     for timing, target in request_timings(row)[0]:
         start, latency = timing.get("start_ms"), float(timing.get("latency_s") or 0.0)
         if not start or latency <= 0:
             continue
+        ttft = float(timing.get("ttft_s") or 0.0)
         out.append({
             "role": str(target.get("role") or timing.get("role") or "agent"),
             "start": float(start),
+            "first": float(start) + min(ttft, latency) * 1000.0 if ttft > 0 else None,
             "end": float(start) + latency * 1000.0,
+            "tools": target.get("tool_names", timing.get("tool_names")),  # None: not recorded
+            "num_tool_calls": target.get("num_tool_calls", timing.get("num_tool_calls")),
             "input": int(timing.get("input_tokens") or 0),
             "cached": int(timing.get("cached_tokens") or 0),
             "output": int(timing.get("output_tokens") or 0),

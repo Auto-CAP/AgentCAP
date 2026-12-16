@@ -10,6 +10,7 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 | `results.jsonl` | Task | One JSON row per task: grading rewards, E2E latency, total and per-role token usage, per-request `turn_stats`, team spawn counts, agent execution times, and, when kernel-profiled, `agentcard.kernels` ([appendix](#appendix-gpu-kernel-level-profiling-deferred)) |
 | `detailed-results_<dataset>_<ts>.jsonl` | Request | One JSON row per LLM request for TEASBench cost/latency analysis (prefill, decode, TPOT, throughput, tokens, tool calls) |
 | `engine_metrics.jsonl` | Run | vLLM `/metrics` samples taken during the run (`--engine-metrics`, or `python -m agent_cap.metrics sample`): KV-cache usage, running/waiting requests, preemptions, prefix-cache hits, FLOPs ([§5](#5-multi-agent-metrics)) |
+| `subagents.json`, `subagents.png`, `timeline_<trial>.png` | Job | How each agent of a task uses the GPU: calls, waits on tools and on other agents, estimated GPU time, tokens, KV ([§5](#5-multi-agent-metrics)) |
 | `team_metrics.json` | Job | Multi-agent metrics (`python -m agent_cap.metrics report`): compute use, memory pressure, KV demand per task and per agent (in calls, waiting on tools, waiting on other agents), GPU-hours per solved task, optionally against the single agent ([§5](#5-multi-agent-metrics)) |
 | `sweep-<stamp>.csv`, `.json`, `.png` | Sweep | One row per configuration and concurrency; saturation point and verdict per configuration; the figure (`scripts/sweep_concurrency.sh`, [§5](#5-multi-agent-metrics)) |
 | `kernels_summary.json` | Job | Kernel profiling, deferred: GPU kernel time per task, phase, category and role ([appendix](#appendix-gpu-kernel-level-profiling-deferred)) |
@@ -229,6 +230,55 @@ Either outcome is worth reporting.
 | (c) Who holds the KV cache, and while doing what | KV demand per task for each configuration (at its lowest concurrency), split by agent; plain while in a model call, `////` while waiting on tools, `xxxx` while waiting on other agents | The multi-agent bar being longer, and how much of it is `xxxx`: memory held only because agents wait on each other |
 | (d) Cost per solved task | GPU-hours per solved task against concurrency | The team's floor being higher, unless its accuracy gain closes the gap |
 
+### How each agent uses the GPU
+
+```bash
+python -m agent_cap.metrics subagents --results results/harbor/<job>/results.jsonl [--task <task id>]
+```
+
+This shows, for each agent of a multi-agent task (subagents, a lead and its
+teammates, a planner and its executor), what it does on the machine. It writes
+`subagents.json`, `subagents.png` (per agent, averaged over the tasks in which
+it appears) and `timeline_<trial>.png` (one task; by default the one with the
+most agents).
+
+| Column | Meaning |
+|---|---|
+| in calls | Seconds per task with one of the agent's model requests in flight |
+| wait tools | Seconds between its requests after it called a tool other than a coordination tool |
+| wait agents | Seconds between its requests after it called a coordination tool (`wait_agent`, `spawn_teammate`, `send_message`, `Task`, ...) or no tool, i.e. handed the work to another agent |
+| GPU s (est) | Estimated GPU time: while `n` requests of the job are in flight on the engine, each is credited `1/n` of the time. A model of sharing, not a measurement |
+| GPU share | The agent's part of all estimated GPU time |
+| batched | Mean number of requests in flight on the engine during the agent's calls (1 = it ran alone) |
+| prefill tok, decode tok | Prompt tokens computed (not served from the prefix cache), and tokens generated |
+| KV share | The agent's part of all KV demand (context tokens × time kept) |
+
+The timeline draws, on one time axis from the agent's start:
+
+* **Calls and waits:** a lane per agent. Each call is split into prefill (to the
+  first token, dark) and decode (light); waits on tools are `////`, waits on
+  other agents `xxxx`.
+* **KV cache:** the KV cache each agent needs kept, stacked.
+* **Requests in flight:** the number of this task's requests in flight on the
+  engine.
+
+What to read from it:
+
+* how long the lead holds its context while its teammates work;
+* whether teammates call the model at the same time (requests in flight above
+  1), so the engine can batch them;
+* which agent's context dominates the memory.
+
+**Tool names.** Waits are classified from the tools a request called:
+
+* DSH logs them;
+* CAPAgent records them;
+* DSH runs exported earlier get them from the session logs when re-exported
+  (`python -m agent_cap.harbor export`).
+
+Without tool names, a wait counts as waiting on other agents while another
+agent of the task has a model request in flight.
+
 ### The metrics
 
 | Metric | Unit | Definition | Source |
@@ -242,8 +292,8 @@ Either outcome is worth reporting.
 | Prefix-cache hit rate (engine) | ratio | Increase of `vllm:prefix_cache_hits` over that of `vllm:prefix_cache_queries`, in tokens | `engine_metrics.jsonl` |
 | Recomputed prefill per solved task | tokens | Prompt tokens processed minus those served from cache, divided by solved tasks: context the engine computed again | `engine_metrics.jsonl` |
 | KV demand per task | token-s (GB-s with `--kv-bytes-per-token`) | For each agent (role) of the task: its context after a request (input + output tokens) times the time until its next request starts; for its last request, the request's own duration. Summed over agents. This is what the task needs kept to avoid recomputation, not what vLLM allocated | `results.jsonl` |
-| KV demand held while waiting on tools | ratio | The part of KV demand between a request's end and the agent's next request, while no other agent of the task has a model request in flight | `results.jsonl` |
-| KV demand held while waiting on other agents | ratio | The same, while another agent of the task has a model request in flight (a lead waiting on its teammates, a planner on its executor). Zero for a single agent. An approximation: an agent running a tool while a teammate calls the model counts here too | `results.jsonl` |
+| KV demand held while waiting on tools | ratio | The part of KV demand between a request's end and the agent's next request, after the request called a tool other than a coordination tool | `results.jsonl` |
+| KV demand held while waiting on other agents | ratio | The part of KV demand after a request that called a coordination tool (`wait_agent`, `spawn_teammate`, `Task`, ...) or no tool: the agent handed work to another agent (a lead waiting on its teammates, a planner on its executor). Zero for a single agent. Without recorded tool names: while another agent of the task has a model request in flight | `results.jsonl` |
 | Peak KV demand / capacity | ratio | Highest total KV demand of all tasks in flight at once, over the engine's KV capacity (`num_gpu_blocks × block_size` from `vllm:cache_config_info`), and the share of time above it | both |
 | GPU time | s | Time during which at least one task's agent ran: the union of Harbor's agent-execution intervals (`agentcard.agent_execution`). Image builds and the verifier are left out. Without agent times, the TEAS job wall time | `results.jsonl` |
 | Tasks, and solved tasks, per GPU-hour | 1/GPU-h | Tasks (solved tasks) divided by `GPU time × GPUs / 3600` | `results.jsonl` |

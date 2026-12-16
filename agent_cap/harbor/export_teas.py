@@ -172,6 +172,7 @@ def _agent_row(trial_dir: Path, result: Mapping[str, Any], task_id: str) -> Dict
         meter = {"metered": False, "reason": "the proxy recognised no model requests"}
         metered = False
     if isinstance(own, dict):
+        _add_dsh_tool_names(trial_dir, own)
         card = own.setdefault("agentcard", {})
         card.setdefault("metering", "dsh-session" if card.get("agent") == "deepseek-harness" else "agentcap-host")
         if metered:  # DSH run behind the proxy too: keep both views
@@ -191,6 +192,26 @@ def _agent_row(trial_dir: Path, result: Mapping[str, Any], task_id: str) -> Dict
         note = meter.get("reason") if isinstance(meter, dict) else None
         return harbor_context_row(trial_dir, result, task_id, f"unmetered: {note}" if note else None)
     return _empty_row(task_id, f"missing agent/{RESULT_FILENAME} (agent did not report)")
+
+
+def _add_dsh_tool_names(trial_dir: Path, row: Dict[str, Any]) -> None:
+    """Rows written before DSH requests carried tool names: take them from the session logs."""
+    stats = row.get("turn_stats") or []
+    if not stats or all("tool_names" in st for st in stats):
+        return
+    sessions = trial_dir / "agent" / "dsh-home" / "sessions"
+    if not sessions.is_dir():
+        return
+    try:
+        from agent_cap.harbor.dsh import tool_names_by_request
+
+        names = tool_names_by_request(sessions)
+    except Exception:
+        return
+    for st in stats:
+        key = (st.get("start_ms"), st.get("input_tokens"), st.get("output_tokens"))
+        if "tool_names" not in st and key in names:
+            st["tool_names"] = names[key]
 
 
 def trial_row(trial_dir: Path, *, pass_threshold: float = 1.0) -> Dict[str, Any]:

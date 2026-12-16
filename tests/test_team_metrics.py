@@ -198,3 +198,46 @@ def test_export_records_agent_execution(tmp_path):
     ex = row["agentcard"]["agent_execution"]
     assert ex["finished_ms"] - ex["started_ms"] == 90_000.0
     assert agent_interval_ms(row) == (ex["started_ms"], ex["finished_ms"])
+
+
+# --------------------------------------------------------------------------- #
+# What agents wait on, and how each agent uses the GPU
+# --------------------------------------------------------------------------- #
+
+def test_waits_follow_the_tools_called():
+    """A lead that called wait_agent waits on agents for the whole gap; a worker that ran bash waits on tools."""
+    row = {"task_id": "t", "turn_stats": [
+        dict(req("lead", 0, 1, 1000, 0, 10), tool_names=["spawn_teammate"]),
+        dict(req("worker1", 1, 1, 500, 0, 10), tool_names=["bash"]),
+        dict(req("lead", 2, 1, 1100, 0, 10), tool_names=["wait_agent"]),
+        dict(req("worker1", 8, 1, 600, 0, 10), tool_names=[]),
+        dict(req("lead", 9, 1, 1200, 0, 10), tool_names=[]),
+    ]}
+    d = kv_demand(row)
+    # lead: waits 1-2 s and 3-9 s on agents (spawn_teammate, wait_agent); worker1: 2-8 s on tools (bash)
+    assert d["by_role"]["lead"]["waiting_agents_token_s"] == 1010 * 1 + 1110 * 6
+    assert d["by_role"]["worker1"]["waiting_token_s"] == 510 * 6 and "waiting_agents_token_s" not in d["by_role"]["worker1"]
+
+
+def test_agent_usage_shares_the_gpu_between_overlapping_requests():
+    from agent_cap.metrics.subagents import agent_usage, pick_task
+
+    row = {"task_id": "t", "turn_stats": [
+        dict(req("lead", 0, 2, 1000, 400, 10), tool_names=["wait_agent"]),
+        dict(req("worker1", 1, 2, 500, 0, 20), tool_names=["bash"]),
+        dict(req("lead", 6, 1, 1200, 1000, 5), tool_names=[]),
+    ]}
+    u = agent_usage([row])
+    # 0-1 s lead alone, 1-2 s both (half each), 2-3 s worker1 alone, 6-7 s lead alone
+    assert u["lead"]["gpu_s_per_task"] == 2.5 and u["worker1"]["gpu_s_per_task"] == 1.5
+    assert u["lead"]["gpu_share"] == round(2.5 / 4, 4) and u["worker1"]["batched_with"] == 1.5
+    assert u["lead"]["prefill_tokens_per_task"] == 600 + 200 and u["lead"]["decode_tokens_per_task"] == 15
+    assert u["lead"]["wait_agents_s_per_task"] == 4.0 and list(u) == ["lead", "worker1"]
+    assert pick_task([{"task_id": "x", "turn_stats": []}, row]) == 1
+
+
+def test_subagents_cli(tmp_path, capsys):
+    (tmp_path / "results.jsonl").write_text(json.dumps(team_row()) + "\n")
+    assert metrics_main(["subagents", "--results", str(tmp_path / "results.jsonl"), "--no-plot"]) == 0
+    assert "lead" in json.loads((tmp_path / "subagents.json").read_text())
+    assert "GPU share" in capsys.readouterr().out

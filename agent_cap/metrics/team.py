@@ -68,16 +68,38 @@ def _split_wait(a: float, b: float, others: List[Tuple[float, float]]) -> List[T
     return segs
 
 
+# Tools whose call means the agent is waiting on other agents (DSH Agent Teams, Claude Code
+# subagents, generic delegation).
+COORDINATION_TOOLS = {"wait_agent", "wait", "wait_for_agent", "spawn_teammate", "spawn_agent", "send_message",
+                      "team_task_list", "Task", "task", "agent", "subagent", "delegate", "run_subagent"}
+
+
+def _wait_kind(req: Mapping[str, Any]) -> Optional[str]:
+    """What an agent waits on after this request, from the tools it called: ``agents`` when
+    it called a coordination tool or no tool at all (it handed work to another agent),
+    ``tools`` otherwise; None when the request does not record its tools."""
+    names = req.get("tools")
+    if names is not None:
+        if any(n in COORDINATION_TOOLS for n in names):
+            return "agents"
+        return "tools" if names else "agents"
+    if req.get("num_tool_calls") == 0:
+        return "agents"
+    return None
+
+
 def kv_holds(row: Mapping[str, Any]) -> List[Tuple[str, float, float, int, str]]:
     """KV demand of one task as intervals: (role, from_ms, to_ms, context tokens, state).
 
     An agent (one role) needs its context, ``input + output`` tokens of its
     latest request, kept from that request's start until its next request
     starts, so that the next call does not recompute it. ``state`` is ``call``
-    while its request runs; between a request's end and its next start the agent
-    waits: on ``agents`` while another agent of the task has a model request in
-    flight (a lead waiting for its teammates, a planner for its executor), else
-    on ``tools``. After its last request the agent needs nothing kept.
+    while its request runs. Between a request's end and its next start the agent
+    waits, on ``agents`` or on ``tools``: from the tools the request called
+    (``wait_agent`` and other coordination tools, or none at all, mean it waits
+    on other agents); when tools are not recorded, it counts as waiting on
+    agents while another agent of the task has a model request in flight. After
+    its last request the agent needs nothing kept.
     """
     by_role: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in requests_of(row):
@@ -93,7 +115,11 @@ def kv_holds(row: Mapping[str, Any]) -> List[Tuple[str, float, float, int, str]]
                 nxt = reqs[i + 1]["start"]
                 holds.append((role, r["start"], min(r["end"], nxt), ctx, "call"))
                 if nxt > r["end"]:
-                    holds += [(role, a, b, ctx, state) for a, b, state in _split_wait(r["end"], nxt, others[role])]
+                    kind = _wait_kind(r)
+                    if kind is None:
+                        holds += [(role, a, b, ctx, state) for a, b, state in _split_wait(r["end"], nxt, others[role])]
+                    else:
+                        holds.append((role, r["end"], nxt, ctx, kind))
             else:
                 holds.append((role, r["start"], r["end"], ctx, "call"))
     return holds

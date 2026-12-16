@@ -1055,6 +1055,7 @@ def _serialize_result(res, verbose: int) -> Dict[str, Any]:
                 "ttft_s": round(t.ttft_s, 6),
                 "decode_s": round(t.decode_s, 6),
                 "num_tool_calls": len(t.tool_calls),
+                "tool_names": [str((tc.get("function") or {}).get("name") or "") for tc in t.tool_calls],
             }
             for t in res.turns
         ]
