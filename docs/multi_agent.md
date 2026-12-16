@@ -19,7 +19,7 @@ DSH coding team on NL2Repo.
 
 ![Timeline of a lead and one worker](figures/multi_agent_example.png)
 
-*Made-up example: the lead spawns a worker and waits for it.*
+*Made-up example: the lead spawns two teammates and waits for them. Shaded: two calls at once.*
 
 ## Questions and metrics
 
@@ -86,14 +86,14 @@ called. $s'$ is the start of the same agent's next call; $T$ is the task's time.
 $$\text{alive} = \frac{1}{T}\sum_{\text{agents}} (\text{last } e - \text{first } s) \qquad \text{active} = \frac{1}{T}\sum_{\text{agents}} \text{time in calls}$$
 
 Both are the average number of agents over the task, i.e. the area under the
-line in panel b of the figure divided by the task's 9 s:
+line in panel b of the figure divided by the task's 10 s:
 
-- alive: lead 9 s (0–9) + worker 7 s (1–8) = 16 agent·s, over 9 s = **1.78**.
-  On average, 1.78 contexts sit in the KV cache.
-- active: lead 2 s + worker 4 s in calls = 6 agent·s, over 9 s = **0.67**.
-  On average, 0.67 agents are computing.
+- alive: lead 10 s + teammate 1 7 s + teammate 2 7 s = 24 agent·s, over 10 s
+  = **2.4**. On average, 2.4 contexts sit in the KV cache.
+- active: lead 2 s + 4 s + 4 s in calls = 10 agent·s, over 10 s = **1.0**. On
+  average, 1 agent is computing.
 
-So only 0.67 / 1.78 = 38% of the contexts held are in use at any moment.
+So only 1.0 / 2.4 = 42% of the contexts held are in use at any moment.
 
 **2. Memory idle waiting on other agents**
 
@@ -102,20 +102,20 @@ After each call, the agent's context ($p + o$ tokens) stays cached until $s'$.
 $$\text{metric} = \frac{\sum_{\text{waits on agents}} (p + o)(s' - e)}{\sum_{\text{calls}} (p + o)(s' - s)}$$
 
 A wait is on another agent when the call before it used `wait_agent`,
-`spawn_teammate`, ... or no tool. Example: 28%.
+`spawn_teammate`, ... or no tool. Example: 19%.
 
 **3. Overlap**
 
 $$\text{overlap} = \frac{\text{time with 2 or more calls running}}{\text{time with at least 1 call running}}$$
 
-Example: 0%.
+Example: 2 s of 8 s = 25% (shaded in the figure).
 
 **4. Coordination share**
 
 $$\text{share} = \frac{\sum_{\text{coordination calls}} (p - c + o)}{\sum_{\text{calls}} (p - c + o)}$$
 
 Coordination calls are the lead's, and any call that uses a coordination tool.
-Example: 29%.
+Example: 20%.
 
 The example's token counts, worked out by hand:
 [metrics.md §5](metrics.md#worked-example).

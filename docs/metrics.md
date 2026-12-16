@@ -93,27 +93,34 @@ optional concurrency sweep. The code is in `agent_cap/metrics`.
 ### Worked example
 
 Made-up numbers, small enough to check by hand; `report` gives the same
-results. One task, 9 s; the lead spawns one worker and waits for it:
+results. One task, 10 s; the lead spawns two teammates and waits for them
+(the figure in [multi_agent.md](multi_agent.md) draws it):
 
-| Time (s) | Lead | Worker |
-|---|---|---|
-| 0–1 | call: 950 prompt + 50 output tokens; calls `spawn_teammate`, `wait_agent` | – |
-| 1–3 | waits on the worker | call: 1,500 + 500; calls `bash` |
-| 3–6 | waits on the worker | `bash` runs |
-| 6–8 | waits on the worker | call: 2,500 (2,000 cached) + 500; reports back |
-| 8–9 | call: 1,100 (1,000 cached) + 100; merges | done |
+| Time (s) | Lead | Teammate 1 | Teammate 2 |
+|---|---|---|---|
+| 0–1 | call: 950 prompt + 50 output tokens; calls `spawn_teammate`, `wait_agent` | – | – |
+| 1–2 | waits | call: 1,500 + 500; calls `bash` | – |
+| 2–3 | waits | (same call) | call: 1,500 + 500; calls `bash` |
+| 3–4 | waits | `bash` runs | (same call) |
+| 4–6 | waits | `bash` runs | `bash` runs |
+| 6–7 | waits | call: 2,500 (2,000 cached) + 500; reports back | `bash` runs |
+| 7–8 | waits | (same call) | call: 2,500 (2,000 cached) + 500; reports back |
+| 8–9 | waits | done | (same call) |
+| 9–10 | call: 1,400 (1,000 cached) + 100; merges | – | – |
 
-1. **Active vs alive agents.** Alive: lead 0–9 s + worker 1–8 s = 16 s, over
-   9 s = **1.78**. Active: lead 2 s + worker 4 s = 6 s, over 9 s = **0.67**.
+1. **Active vs alive agents.** Alive: lead 0–10 s + teammate 1 1–8 s +
+   teammate 2 2–9 s = 24 s, over 10 s = **2.4**. Active: lead 2 s + 4 s + 4 s
+   = 10 s, over 10 s = **1.0**.
 2. **Memory idle while waiting on other agents.** After each call, an agent's
    context (prompt + output) stays in memory until its next call. Lead:
-   1,000 tokens × 8 s + 1,200 × 1 s = 9,200 token·s. Worker: 2,000 × 5 s +
-   3,000 × 2 s = 16,000. The lead's 1,000 tokens held during the 7 s in
-   `wait_agent` are 7,000 token·s: 7,000 / 25,200 = **28%**.
-3. **Overlap.** The calls (0–1, 1–3, 6–8, 8–9 s) never run together: **0%**.
+   1,000 tokens × 9 s + 1,500 × 1 s = 10,500 token·s. Each teammate: 2,000 × 5 s
+   + 3,000 × 2 s = 16,000. Total 42,500. The lead's 1,000 tokens held during the
+   8 s in `wait_agent` are 8,000 token·s: 8,000 / 42,500 = **19%**.
+3. **Overlap.** Calls run during 0–4 s and 6–10 s (8 s); two at once during
+   2–3 s and 7–8 s (2 s): 2 / 8 = **25%**.
 4. **Coordination share.** GPU work = uncached prompt + output tokens. Lead
-   (coordination): 1,000 + 200 = 1,200. Worker: 2,000 + 1,000 = 3,000.
-   1,200 / 4,200 = **29%**.
+   (coordination): 1,000 + 500 = 1,500. Each teammate: 2,000 + 1,000 = 3,000.
+   1,500 / 7,500 = **20%**.
 
 ### How each agent uses the GPU
 
