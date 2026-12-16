@@ -139,11 +139,42 @@ The example's token counts, worked out by hand:
 
 ## Conclusion to share
 
-- **If many contexts sit idle (1, 2) and calls rarely overlap (3):** a coding
-  team costs GPU memory, not compute. Serving it well means offloading a
-  waiting agent's context and bringing it back before it resumes [1] [2] [6].
-- **If most contexts compute and calls often overlap:** the team batches well
-  and uses the GPU better.
+### If the questions come out as prior work suggests
+
+A multi-agent coding team on one serving machine is limited by GPU memory, not
+by compute:
+
+1. **Memory caps the number of teams.** Each teammate adds a context to the KV
+   cache, while the GPU computes for only about one agent at a time (metric 1).
+   A machine runs out of KV cache long before it runs out of compute.
+2. **Waiting on each other wastes memory.** A lead in `wait_agent` holds its
+   context the whole time its teammates work (metric 2). The harness knows when
+   that wait starts and ends, so the engine can move the lead's KV cache to CPU
+   memory and bring it back just in time, freeing GPU memory without
+   recomputation [1] [6].
+3. **More teammates do not fill the GPU.** Their calls rarely overlap, so
+   extra teammates add contexts but no batching (metric 3). To use the GPU
+   better, run more tasks at once instead.
+4. **Coordination is a tax on the GPU.** Part of the compute goes to spawning,
+   waiting and merging (metric 4); shorter hand-offs and reports cut it.
+
+Serving multi-agent coding well is then a memory problem: offload waiting
+agents' KV caches, make the KV cache larger (e.g. FP8 KV cache), and size a
+machine by how many contexts it must hold rather than by its compute.
+
+### If they do not
+
+If most contexts compute and teammates often call the model together, the team
+batches well: more teammates make better use of the GPU, compute is the limit,
+and offloading waiting agents' KV caches matters little. The answers can also
+be mixed, e.g. a lead that holds idle memory while its teammates batch well;
+then both points apply.
+
+### What is new
+
+Prior work measures agents that wait on tools [1] [2] [7]. A team adds a second
+kind of waiting, agents waiting on each other, and metric 2 measures how much
+GPU memory it holds.
 
 ## References
 
