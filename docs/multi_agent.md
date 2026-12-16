@@ -172,7 +172,7 @@ then both points apply.
 
 ### What is new
 
-Prior work measures agents that wait on tools [1] [2] [7]. A team adds a second
+Prior work measures agents that wait on tools or on human approval [1] [2] [7]. A team adds a second
 kind of waiting, agents waiting on each other, and metric 2 measures how much
 GPU memory it holds.
 
