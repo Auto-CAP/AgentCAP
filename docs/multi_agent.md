@@ -3,29 +3,32 @@
 ## Summary
 
 **What we show.** When one machine serves one model, a multi-agent coding
-team spends the machine's GPU memory, not its compute. The team keeps several
-agents' contexts in memory, but those agents mostly wait, on tools and on each
-other. They rarely call the model at the same time, so the engine cannot batch
-them, and part of their compute goes to coordinating instead of coding. A team
-is therefore worth running only if its speedup and accuracy gain pay for the
-extra memory.
+team uses the machine's GPU memory, not its compute. The team keeps several
+agents' contexts in the KV cache, but most of those agents are waiting, on
+tools or on each other, so their memory sits idle. The agents rarely call the
+model at the same time, so the engine cannot batch them, and part of the
+compute they do use goes to coordination rather than code.
 
-**How.** We run the same NL2Repo tasks with a single agent and with a team (a
-DSH lead with teammates, or an agent with subagents), on one model served by
-one vLLM instance on one machine, e.g. Qwen3.8-27B-FP8 on 2×H100 with tensor
-parallelism. Each step of the claim is measured by one metric. Metrics 1–4
-need only the team run; metric 5 also needs the single-agent run.
+**What people can learn.** A team's cost on the machine is the KV memory its
+waiting agents hold. Serving teams better means handling those contexts:
+offloading or dropping them while the agent waits, and bringing them back
+before it resumes [1] [2] [6].
 
-| Step of the claim | Metric | Expected |
-|---|---|---|
-| The team keeps more contexts in memory than it computes with | 1. Active vs alive agents | alive well above active |
-| Much of that memory is held by agents waiting on each other, which a single agent never does | 2. Memory idle while waiting on other agents | a large share |
-| The agents rarely call the model together, so the engine cannot batch them | 3. Overlap | low |
-| Part of the compute goes to coordination, not to the task | 4. Coordination share | a large share |
-| Net result: the team saves less time than the memory it adds | 5. Speedup per memory | below 1 |
+**How.** We run NL2Repo tasks with a team (a DSH lead with teammates, or an
+agent with subagents) on one model served by one vLLM instance on one
+machine, e.g. Qwen3.8-27B-FP8 on 2×H100 with tensor parallelism. Each claim is
+one metric, computed from the team's run alone:
 
-**What would prove it wrong.** High overlap and a speedup per memory above 1.
-Then the team uses the GPU better than a single agent, and that is the result.
+| Claim | Metric | GPU resource | Expected |
+|---|---|---|---|
+| The team keeps more contexts in memory than it computes with | 1. Active vs alive agents | KV memory vs compute | alive well above active |
+| Much of that memory is idle while agents wait on each other | 2. Memory idle while waiting on other agents | KV memory | a large share |
+| The agents rarely call the model together | 3. Overlap | batching | low |
+| Part of the compute goes to coordination | 4. Coordination share | compute | a large share |
+
+**What would prove it wrong.** Active close to alive and a high overlap: the
+teammates compute together, the engine batches them, and the team uses the
+GPU well.
 
 ## Data
 
@@ -36,9 +39,7 @@ cached), its output tokens, and the tools it called.
 ## Example
 
 The numbers are made up so they can be checked by hand; the tool gives the
-same results.
-
-**Team**, one task, 9 s. The lead spawns one worker and waits for it:
+same results. One task, 9 s. The lead spawns one worker and waits for it:
 
 | Time (s) | Lead | Worker |
 |---|---|---|
@@ -47,10 +48,6 @@ same results.
 | 3–6 | waits on the worker | `bash` runs |
 | 6–8 | waits on the worker | call: 2,500 (2,000 cached) + 500; reports back |
 | 8–9 | call: 1,100 (1,000 cached) + 100; merges | done |
-
-**Single agent**, same task, 12 s: calls at 0–1 s (900 + 100), 4–6 s
-(1,500 with 900 cached + 500) and 9–10 s (2,400 with 2,000 cached + 100), with
-`bash` running in between.
 
 ## Metrics
 
@@ -96,21 +93,11 @@ of 4,200 (the worker does 3,000), so **29%**. Multi-agent systems pay such
 overhead on tool-heavy tasks [4], and a single agent matches them at equal
 token budgets [5].
 
-### 5. Speedup per memory
-
-How much faster the team is than the single agent, divided by how much more
-KV memory it uses. This is the only metric that needs the single-agent run
-(on the same tasks). In the example the single agent takes 12 s and holds
-16,500 token·s (1,000 × 4 s + 2,000 × 5 s + 2,500 × 1 s); the team takes 9 s
-and holds 25,200. Speedup 12 / 9 = 1.33, memory 25,200 / 16,500 = 1.53×,
-result 1.33 / 1.53 = **0.87**. Below 1, the team adds more memory than the time
-it saves. Report it with the accuracy change [6].
-
 ### Optional: context still cached after a wait
 
 The share of an agent's previous prompt that the engine still held when the
 agent called again. It shows whether waiting gets contexts evicted and
-recomputed [7] [8]. It needs vLLM's `--enable-prompt-tokens-details`, which the
+recomputed [6] [7]. It needs vLLM's `--enable-prompt-tokens-details`, which the
 `k8s/serve_*.yaml` configs set.
 
 ## Result
@@ -121,24 +108,18 @@ recomputed [7] [8]. It needs vLLM's `--enable-prompt-tokens-details`, which the
 | 2. Memory idle while waiting on other agents | a large share | 28% | pending |
 | 3. Overlap | low | 0% | pending |
 | 4. Coordination share | a large share | 29% | pending |
-| 5. Speedup per memory | below 1 | 0.87 | pending |
-| Accuracy change | – | – | pending |
 
-The example matches the claim on every metric: on this machine its team is
-worth running only if it solves more tasks. The NL2Repo column comes from
-`report` (below), which prints the accuracy change next to metric 5.
+The example matches the claim on every metric. The NL2Repo column comes from
+`report` on the team's run.
 
 ## How to run
 
 ```bash
-python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
-  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 2
+python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl --gpus 2
 python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
 ```
 
-* **`report`** prints the five metrics first, then the details. `--baseline`
-  is the single-agent run on the same tasks; without it, `report` prints
-  metrics 1–4 only.
+* **`report`** prints the four metrics first, then the details.
 * **`subagents`** breaks them down per agent and draws a timeline of one task:
   calls, waits, the KV each agent keeps.
 
@@ -154,6 +135,5 @@ them; DSH runs made before that need a re-export with
 3. Y. Zheng et al. *Semantics, Workflows, and Infrastructure: Understanding Agent Serving at Production Scale.* [arXiv:2609.34432](https://arxiv.org/abs/2609.34432), 2026.
 4. Y. Kim et al. *Towards a Science of Scaling Agent Systems.* [arXiv:2512.08296](https://arxiv.org/abs/2512.08296), 2025.
 5. D. Tran, D. Kiela. *Single-Agent LLMs Outperform Multi-Agent Systems on Multi-Hop Reasoning Under Equal Thinking Token Budgets.* [arXiv:2604.02460](https://arxiv.org/abs/2604.02460), 2026.
-6. S. Kapoor et al. *AI Agents That Matter.* TMLR 2025, [arXiv:2407.01502](https://arxiv.org/abs/2407.01502).
-7. Z. Pan et al. *KVFlow: Efficient Prefix Caching for Accelerating LLM-Based Multi-Agent Workflows.* [arXiv:2507.07400](https://arxiv.org/abs/2507.07400), 2025.
-8. R. Abhyankar et al. *InferCept: Efficient Intercept Support for Augmented Large Language Model Inference.* [arXiv:2402.01869](https://arxiv.org/abs/2402.01869), 2024.
+6. Z. Pan et al. *KVFlow: Efficient Prefix Caching for Accelerating LLM-Based Multi-Agent Workflows.* [arXiv:2507.07400](https://arxiv.org/abs/2507.07400), 2025.
+7. R. Abhyankar et al. *InferCept: Efficient Intercept Support for Augmented Large Language Model Inference.* [arXiv:2402.01869](https://arxiv.org/abs/2402.01869), 2024.

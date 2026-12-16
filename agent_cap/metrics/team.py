@@ -539,7 +539,6 @@ REPORT = [
     ("2. memory idle while waiting on other agents", "kv_waiting_agents_share", "pct"),
     ("3. overlap (2+ agents calling at once)", "multi_agent.overlap_share", "pct"),
     ("4. coordination share of GPU work", "multi_agent.coordination_work_share", "pct"),
-    ("5. speedup per memory (needs --baseline)", "cmp.speedup_per_memory", ""),
     ("   context still cached after a wait", "cache_reuse.resume_hit", "pct"),
     ("Details", None, ""),
     ("   agents per task", "multi_agent.agents_per_task", ""),
@@ -561,15 +560,15 @@ REPORT = [
 def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = None,
                   cmp: Optional[Mapping[str, Any]] = None) -> str:
     cols = [("this job", job)] + ([("baseline", base)] if base else [])
-    lines = [f"{'':40s}" + "".join(f"{name:>14s}" for name, _ in cols)]
+    lines = [f"{'':46s}" + "".join(f"{name:>14s}" for name, _ in cols)]
     for label, key, kind in REPORT:
         if key is None:
             lines.append(label)
             continue
         if key.startswith("cmp."):  # team against the baseline: one value, in the first column
-            lines.append(f"{label:40s}" + f"{_fmt(_get(cmp or {}, key[4:]), kind):>14s}")
+            lines.append(f"{label:46s}" + f"{_fmt(_get(cmp or {}, key[4:]), kind):>14s}")
             continue
-        lines.append(f"{label:40s}" + "".join(f"{_fmt(_get(d, key), kind):>14s}" for _, d in cols))
+        lines.append(f"{label:46s}" + "".join(f"{_fmt(_get(d, key), kind):>14s}" for _, d in cols))
     for name, d in cols:
         by_wait = (d.get("cache_reuse") or {}).get("resume_hit_by_wait") or {}
         if by_wait:

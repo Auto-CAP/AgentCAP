@@ -85,7 +85,7 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-What these metrics are for, and the five that matter, are in
+What these metrics are for, and the four that matter, are in
 [multi_agent.md](multi_agent.md). This section gives the exact definitions. It
 also covers the per-agent view (`python -m agent_cap.metrics subagents`) and an
 optional concurrency sweep. The code is in `agent_cap/metrics`.
@@ -172,9 +172,8 @@ writes:
 The commands, for single jobs and for runs started by other scripts:
 
 ```bash
-# the evidence for one job, against the single agent on the same tasks
-python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
-  --baseline results/harbor/<single-agent job>/results.jsonl --gpus 2 --peak-tflops 1979
+# the metrics of one job (add --baseline <single-agent results.jsonl> to compare)
+python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl --gpus 2 --peak-tflops 1979
 
 # record the engine's /metrics next to a job started by another script; stop with Ctrl-C
 python -m agent_cap.metrics sample --url http://localhost:30000 --out results/harbor/<job>/engine_metrics.jsonl
@@ -249,7 +248,7 @@ Either outcome is worth reporting.
 | Agents alive, agents in a model call | agents | Per task with several agents: sum over agents of (last request end − first request start), and of time with one of its requests in flight, each divided by the task's span; averaged over tasks by time | `results.jsonl` |
 | GPU work spent on coordination | ratio | `(prompt − cached) + generated` tokens of coordinating requests over all requests. A request coordinates if it calls a coordination tool (`spawn_teammate`, `wait_agent`, `send_message`, `Task`, ...), comes from a coordinating role (planner, supervisor, lead, orchestrator), or calls no tool from an agent that delegates | `results.jsonl` |
 | Call time with 2+ agents in flight | ratio | Time with at least two of the task's requests in flight, over time with at least one | `results.jsonl` |
-| Speedup per memory | ratio | `(single agent's agent time per task / team's) / (team's KV memory-time per task / single agent's)`, on the same tasks | two `results.jsonl` |
+| Speedup per memory (optional, with `--baseline`) | ratio | `(single agent's agent time per task / team's) / (team's KV memory-time per task / single agent's)`, on the same tasks | two `results.jsonl` |
 | Parallelism | requests | `Σ latency_s / Σ requests_s`: how many of a task's requests are in flight at once while any is. 1.0 for a single agent; above 1.0 only if agents call the model at the same time, which is when the engine can batch them [7] | `results.jsonl` |
 
 Notes:
