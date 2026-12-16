@@ -145,9 +145,6 @@ The example's token counts, worked out by hand:
 - **If most contexts compute and calls often overlap:** the team batches well
   and uses the GPU better.
 
-We have not run NL2Repo yet: every number in this document comes from the
-made-up example in the figure.
-
 ## References
 
 1. Z. Bian et al. *TokenCake: A KV-Cache-centric Serving Framework for LLM-based Multi-Agent Applications.* EuroSys 2027, [arXiv:2510.18586](https://arxiv.org/abs/2510.18586).
