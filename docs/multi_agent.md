@@ -32,10 +32,48 @@ DSH coding team on NL2Repo.
 
 ## What the answers are for
 
-1. Which one limits how many teams fit on one machine: memory or compute.
-2. Whether the engine should offload a waiting lead's KV cache, and bring it back when teammates report [1] [6].
-3. Whether more teammates fill the GPU, or only add memory.
-4. How much compute better coordination could save.
+### 1. How many teams one machine can run
+
+Every alive agent needs its context in the KV cache, whether it computes or
+not. For example, if vLLM's KV cache holds 500k tokens and each context is 64k
+tokens, at most 7 contexts fit: two teams of a lead and two teammates, even if
+the GPU only ever computes for one agent at a time.
+
+- If alive is well above active, memory, not compute, caps the number of
+  teams. Make room in the KV cache (FP8 KV cache, offloading to CPU memory,
+  fewer teammates); a faster GPU would not help.
+- If alive is close to active, the memory is in use, and compute is the limit.
+
+### 2. Whether to offload a waiting lead's KV cache
+
+Once the lead calls `wait_agent`, it will not call the model until a teammate
+reports back, but its context still occupies GPU memory.
+
+- If the share is large, move the lead's KV cache to CPU memory when it calls
+  `wait_agent`, and copy it back when a teammate reports. That frees GPU memory
+  for other agents, and the lead does not recompute its context [1] [6].
+- If the share is small, this is not worth building.
+
+### 3. Whether more teammates make better use of the GPU
+
+In each decode step the GPU reads the model weights once, for all running
+requests together, so two requests in one step take about as long as one.
+This is batching.
+
+- If overlap is high, teammates call the model together and share steps: more
+  teammates use the GPU better.
+- If overlap is low, each step serves one agent: more teammates only add
+  contexts to memory. To fill the GPU, run more tasks at once instead.
+
+### 4. How much the team's coordination costs
+
+Spawning teammates, waiting, reading their reports and merging are model calls
+too: the GPU processes their prompts and generates their output, but they write
+no code.
+
+- If the share is large, shorten hand-offs and reports, check in less often, or
+  use fewer teammates.
+- If the share is small, coordination costs the GPU little.
 
 ## How each metric is computed
 
