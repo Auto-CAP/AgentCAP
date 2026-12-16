@@ -85,112 +85,10 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-One model, served on one machine. The same coding tasks (NL2Repo) run once with a
-single agent and once with a team: a DSH lead with teammates, or subagents.
-These metrics tell what the team does to the machine. They need request times,
-tokens and tool names (`results.jsonl`), and no kernel traces. The code is in
-`agent_cap/metrics`; the command is `python -m agent_cap.metrics`.
-
-### The story
-
-**A coding team on one GPU is a set of mostly idle contexts. It pays the
-machine in memory, not compute, and its parallelism rarely reaches the GPU. On a
-fixed machine, a team trades memory for speed, and the trade is not always
-worth it.**
-
-**1. Coding agents are becoming teams.** Claude Code spawns subagents, and DSH
-runs a lead with teammates. The usual expectation is that parallel agents
-finish sooner and use the GPU better. The question: on the same model and the
-same machine, what changes on the GPU when one agent becomes a team?
-
-**2. A team keeps several contexts alive, but few of them compute.**
-
-* An agent is alive from its first model request to its last, and its context
-  must stay in the KV cache all that time. A team has several agents alive, but
-  at any moment few of them are in a model call.
-* The rest wait: workers on their own tools (shell, tests), the lead in
-  `wait_agent` on its workers. A single agent never waits on another agent.
-
-*Shown by:* agents alive vs agents in a model call; share of alive time not in a
-call; KV held while waiting on other agents.
-*Prior work:* caches of agents stalled on long function calls sit idle in GPU
-memory [12].
-
-**3. The team's parallelism rarely reaches the GPU.**
-
-* Teammates seldom call the model at the same moment, so the engine seldom
-  batches them; in production, sibling agent requests rarely overlap [7].
-* Part of what the GPU computes goes into running the team itself: spawning,
-  waiting, delegating and merging. Multi-agent systems incur overhead on
-  tool-heavy tasks [16], and a single agent matches them at equal token budgets
-  [8].
-
-*Shown by:* call time with two or more agents in flight; GPU work spent on
-coordination.
-
-**4. So the team's cost on the machine is memory over time.**
-
-* Idle contexts occupy KV cache that other tasks could use. When memory is
-  short they are evicted and recomputed on return: LRU eviction discards
-  agents' KV shortly before reuse [13], recomputing contexts takes 37-40% of
-  forward time [14], and resuming without KV is nearly 10x slower [4].
-* Shared prefixes offset part of it: a teammate's first prompt (task spec,
-  system prompt) may already be cached from the lead [6].
-
-*Shown by:* KV memory-time per task, and how much of it is held while waiting;
-context still cached after a wait, and tokens recomputed; subagents' first
-prompt already cached.
-
-**5. On a fixed machine, a team trades memory for speed.**
-
-* Speedup per memory compares what the team gains in task time with the extra
-  KV memory-time it holds. For example, 1.2x faster for 2.5x the memory means
-  the machine serves fewer tasks at once. The team is then worth it only if its
-  accuracy gain pays for that [11].
-* The levers are on the memory side:
-  * offload or compact the lead's context while it waits;
-  * share the task prefix across subagents;
-  * keep subagents in step so their calls batch;
-  * or run a single agent.
-
-*Shown by:* speedup, KV memory-time ratio and speedup per memory against the
-single agent; accuracy difference; GPU-hours per solved task.
-
-**If the data disagree, the story changes, and that is worth telling too.** For
-example, if teammates do call the model together (much call time with two or
-more agents in flight), the story becomes "teams fill the GPU".
-
-### The metrics of the story
-
-`python -m agent_cap.metrics report --results <team>/results.jsonl --baseline <single>/results.jsonl`
-prints them in this order. The section numbers match the steps above.
-
-| Step | Metric | Report line | Prior work |
-|---|---|---|---|
-| 2 | Agents alive vs agents in a model call (time-averaged per task) | `agents alive`, `agents in a model call` | [12] |
-| 2 | Share of alive agents' time not in a call | `alive agents' time not in a call` | [12] |
-| 2 | KV held while waiting on other agents (share of KV memory-time) | `KV held while waiting on other agents` | [12] [4] |
-| 3 | Call time with two or more agents in flight | `call time with 2+ agents in flight` | [7] |
-| 3 | GPU work spent on coordination (computed prompt plus generated tokens of coordinating calls) | `GPU work spent on coordination` | [16] [8] |
-| 4 | KV memory-time per task (context tokens × seconds kept), held while waiting on tools / on agents | `KV memory-time per task`, `of which waiting on ...` | [12] [14] |
-| 4 | Context still cached after a wait (by wait length and kind); tokens recomputed after waits | `context still cached after a wait`, `context recomputed after waits` | [13] [14] [4] [15] |
-| 4 | Subagents' first prompt already cached; tokens computed for it | `subagents' first prompt ...` | [6] [13] |
-| 5 | Speedup, KV memory-time ratio, speedup per memory; accuracy difference | `this job vs baseline` | [16] [11] |
-| 5 | GPU-hours per solved task | `GPU-hours per solved task` | [11] [9] |
-
-`python -m agent_cap.metrics subagents` draws steps 2 to 4 for each agent (see
-[How each agent uses the GPU](#how-each-agent-uses-the-gpu)). Definitions are in
-[Definitions](#definitions).
-
-**Requirements.**
-
-* **Tool names:** waits and coordination are classified from the tools each
-  request called. DSH and CAPAgent record them; re-export DSH runs made before
-  that with `python -m agent_cap.harbor export`.
-* **Cached tokens:** start vLLM with `--enable-prompt-tokens-details` (cached
-  tokens in the usage).
-* **Comparable runs:** the single agent and the team run the same tasks on the
-  same engine.
+What these metrics are for, and the five that matter, are in
+[multi_agent.md](multi_agent.md). This section gives the exact definitions. It
+also covers the per-agent view (`python -m agent_cap.metrics subagents`) and an
+optional concurrency sweep. The code is in `agent_cap/metrics`.
 
 ### How each agent uses the GPU
 
@@ -241,9 +139,9 @@ What to read from it:
 Without tool names, a wait counts as waiting on other agents while another
 agent of the task has a model request in flight.
 
-### Follow-up: does that memory limit the machine?
+### Optional: does that memory limit the machine?
 
-Step 4 says idle contexts take memory. Whether that memory, rather than
+Idle contexts take memory. Whether that memory, rather than
 compute, limits how many tasks the machine runs at once is tested by running the
 single agent and the team at increasing concurrency, with the engine's own
 counters (`/metrics`) recorded. This also provides the machine context in the

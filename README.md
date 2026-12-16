@@ -170,36 +170,17 @@ An agent can download a reference implementation from PyPI instead of writing
 one; scan trajectories before reporting NL2Repo results
 ([docs/harbor.md](docs/harbor.md#nl2repo)).
 
-### 9. Multi-agent metrics: what a coding team does to the machine
+### 9. Multi-agent metrics
 
-One model on one machine: run the same tasks with a single agent and with a
-team (a DSH lead with teammates, or subagents). The metrics tell a story in
-four steps:
-
-1. **Contexts alive, few computing.** A team keeps several contexts alive, but
-   few of them are in a model call.
-2. **Parallelism.** Does the team's parallelism reach the GPU, or do the agents
-   take turns?
-3. **Memory over time.** The cost is KV memory held over time, much of it while
-   agents wait on tools and on each other.
-4. **The trade.** On a fixed machine, the team trades memory for speed:
-   speedup per memory.
+Run the same tasks with a single agent and with a team (a DSH lead with
+teammates), then compare what each does to the GPU:
 
 ```bash
 python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl \
   --baseline results/harbor/<single-agent job>/results.jsonl --gpus 1
-python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
 ```
 
-`report` prints the metrics of each step, and the comparison with the single
-agent. `subagents` breaks them down per agent and draws a timeline of one task.
-Start vLLM with `--enable-prompt-tokens-details` for cached tokens. Re-export
-older DSH runs with `python -m agent_cap.harbor export` to record their tool
-names.
-
-The story, every metric with the prior work it follows, and a follow-up
-concurrency sweep (`scripts/sweep_concurrency.sh`, with `--engine-metrics`) are
-in [docs/metrics.md §5](docs/metrics.md#5-multi-agent-metrics).
+What we want to show and the five metrics: [docs/multi_agent.md](docs/multi_agent.md).
 Kernel-level profiling (`python -m agent_cap.profiling`) is deferred; see
 [docs/profiling.md](docs/profiling.md).
 
@@ -350,6 +331,7 @@ python -m agent_cap.agents --mock --strategy plan-execute --task "compute 1+1"
 | [docs/agents/extending.md](docs/agents/extending.md) | Recipes for custom strategies, protocols, tools, evaluators |
 | [docs/profiling.md](docs/profiling.md) | Kernel-level profiling (deferred): GPU kernels per task, role, request, prefill/decode |
 | [docs/metrics.md](docs/metrics.md) | Complete reference table of benchmark, TEAS, and GPU kernel profiling metrics |
+| [docs/multi_agent.md](docs/multi_agent.md) | Multi-agent coding on one GPU: what to show and the five metrics |
 | [docs/harbor.md](docs/harbor.md) | Any harness on Harbor (CAPAgent, DeepSeek Harness, Codex, Claude Code, ...): one set of flags, metering proxy, IMO-AnswerBench and NL2Repo, TEAS export |
 
 ## Citation

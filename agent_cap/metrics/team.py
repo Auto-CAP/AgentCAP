@@ -533,39 +533,28 @@ def _fmt(v: Any, kind: str = "") -> str:
 
 REPORT = [
     ("accuracy", "accuracy", "pct"),
-    ("2. Contexts alive, few computing (tasks with several agents)", None, ""),
-    ("   agents per task", "multi_agent.agents_per_task", ""),
-    ("   agents alive (context kept), mean", "multi_agent.agents_alive", ""),
-    ("   agents in a model call, mean", "multi_agent.agents_in_calls", ""),
-    ("   alive agents' time not in a call", "multi_agent.alive_but_not_in_calls", "pct"),
-    ("   KV held while waiting on other agents", "kv_waiting_agents_share", "pct"),
-    ("3. Does the team's parallelism reach the GPU?", None, ""),
-    ("   call time with 2+ agents in flight", "multi_agent.overlap_share", "pct"),
-    ("   GPU work spent on coordination", "multi_agent.coordination_work_share", "pct"),
-    ("4. The cost is memory over time", None, ""),
-    ("   KV memory-time per task (token-s)", "kv_token_s_per_task", "int"),
-    ("   KV memory-time per task (GB-s)", "kv_gb_s_per_task", ""),
-    ("   of which waiting on tools", "kv_waiting_tools_share", "pct"),
-    ("   of which waiting on other agents", "kv_waiting_agents_share", "pct"),
+    ("Multi-agent metrics (docs/multi_agent.md)", None, ""),
+    ("1. active agents (in a model call), mean", "multi_agent.agents_in_calls", ""),
+    ("   alive agents (context kept), mean", "multi_agent.agents_alive", ""),
+    ("2. memory held waiting on other agents", "kv_waiting_agents_share", "pct"),
+    ("3. overlap (2+ agents calling at once)", "multi_agent.overlap_share", "pct"),
+    ("4. coordination share of GPU work", "multi_agent.coordination_work_share", "pct"),
+    ("5. speedup per memory (needs --baseline)", "cmp.speedup_per_memory", ""),
     ("   context still cached after a wait", "cache_reuse.resume_hit", "pct"),
-    ("   ... after waiting on tools", "cache_reuse.resume_hit_by_wait_kind.tools", "pct"),
-    ("   ... after waiting on other agents", "cache_reuse.resume_hit_by_wait_kind.agents", "pct"),
+    ("Details", None, ""),
+    ("   agents per task", "multi_agent.agents_per_task", ""),
+    ("   KV memory-time per task (token-s)", "kv_token_s_per_task", "int"),
+    ("   of which waiting on tools", "kv_waiting_tools_share", "pct"),
     ("   context recomputed after waits / task", "cache_reuse.recomputed_after_wait_per_task", "int"),
     ("   subagents' first prompt already cached", "multi_agent.subagent_first_prompt_cached", "pct"),
-    ("   subagents' first prompt computed / task", "multi_agent.subagent_first_prompt_computed_per_task", "int"),
-    ("5. The trade (and 'vs baseline' below)", None, ""),
     ("   agent time per task (s)", "agent_time_s_per_task", ""),
     ("   tokens per task", "tokens_per_task", "int"),
     ("   GPU-hours per solved task", "gpu_hours_per_solved", ""),
-    ("   solved tasks per GPU-hour", "solved_per_gpu_hour", ""),
-    ("Machine context (engine /metrics, if sampled)", None, ""),
-    ("   request duty (GAR)", "request_duty", "pct"),
+    ("Engine (only with --engine-metrics)", None, ""),
     ("   engine busy (requests running)", "engine_busy_fraction", "pct"),
-    ("   MFU", "mfu", "pct"),
     ("   KV-cache usage while serving, p95", "kv_usage_p95", "pct"),
     ("   preemptions per task", "preemptions_per_task", ""),
     ("   prefix-cache hit rate (engine)", "engine_prefix_hit_rate", "pct"),
-    ("   input:output tokens", "io_ratio", ""),
 ]
 
 
@@ -576,6 +565,9 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
     for label, key, kind in REPORT:
         if key is None:
             lines.append(label)
+            continue
+        if key.startswith("cmp."):  # team against the baseline: one value, in the first column
+            lines.append(f"{label:40s}" + f"{_fmt(_get(cmp or {}, key[4:]), kind):>14s}")
             continue
         lines.append(f"{label:40s}" + "".join(f"{_fmt(_get(d, key), kind):>14s}" for _, d in cols))
     for name, d in cols:

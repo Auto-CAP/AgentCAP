@@ -140,7 +140,7 @@ def test_report_cli(tmp_path, capsys):
     out = json.loads((tmp_path / "team" / "team_metrics.json").read_text())
     assert out["job"]["inputs"]["gpu_time_s"] == 10.0 and out["vs_baseline"]["accuracy_delta"] == 0.5
     text = capsys.readouterr().out
-    assert "2. Contexts alive, few computing" in text and "waiting on other agents" in text
+    assert "Multi-agent metrics" in text and "2. memory held waiting on other agents" in text
     assert "this job vs baseline: accuracy +50.0 pp" in text
 
 
