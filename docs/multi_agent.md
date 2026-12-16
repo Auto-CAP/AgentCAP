@@ -1,116 +1,70 @@
 # Multi-Agent Coding on One Serving Machine
 
-## Summary
+Setting: one model, served by one vLLM instance on one machine (e.g.
+Qwen3.8-27B-FP8 on 2×H100 with tensor parallelism), runs a multi-agent coding
+team on NL2Repo: a DSH lead with teammates, or an agent with subagents.
 
-**What we show.** When one machine serves one model, a multi-agent coding
-team uses the machine's GPU memory, not its compute. The team keeps several
-agents' contexts in the KV cache, but most of those agents are waiting, on
-tools or on each other, so their memory sits idle. The agents rarely call the
-model at the same time, so the engine cannot batch them, and part of the
-compute they do use goes to coordination rather than code.
+## Prior work
 
-**What people can learn.** A team's cost on the machine is the KV memory its
-waiting agents hold. Serving teams better means handling those contexts:
-offloading or dropping them while the agent waits, and bringing them back
-before it resumes [1] [2] [6].
+* Agents stalled on tool calls keep their KV cache in GPU memory, where it sits
+  idle; under memory pressure this evicts the caches of agents about to run
+  [1].
+* Keeping a waiting agent's KV cache can cut serving goodput by 41%, while
+  dropping it makes the agent's resume nearly 10× slower [2].
+* Caches dropped during a wait must be recomputed: LRU eviction often discards
+  an agent's KV shortly before it is reused [6], and recomputing the context
+  after tool calls takes 37–40% of the model's forward time [7].
+* In production, sibling agent requests rarely run at the same time [3].
+* Multi-agent systems carry overhead on tool-heavy tasks [4], and at equal
+  thinking-token budgets a single agent matches or beats them [5].
 
-**How.** We run NL2Repo tasks with a team (a DSH lead with teammates, or an
-agent with subagents) on one model served by one vLLM instance on one
-machine, e.g. Qwen3.8-27B-FP8 on 2×H100 with tensor parallelism. Each claim is
-one metric, computed from the team's run alone:
+## What we found
 
-| Claim | Metric | GPU resource | Expected |
-|---|---|---|---|
-| The team keeps more contexts in memory than it computes with | 1. Active vs alive agents | KV memory vs compute | alive well above active |
-| Much of that memory is idle while agents wait on each other | 2. Memory idle while waiting on other agents | KV memory | a large share |
-| The agents rarely call the model together | 3. Overlap | batching | low |
-| Part of the compute goes to coordination | 4. Coordination share | compute | a large share |
+* Teams pay off in accuracy. In AgentCAP, plan-execute raises MCP-Atlas
+  accuracy for every API model tested, by 4.1 to 16.5 points
+  ([FINDINGS.md](FINDINGS.md)). Those results count API cost, not what a team
+  does to the machine serving it.
+* In a coding team, the lead hands out work and then waits. A DSH lead calls
+  `spawn_teammate`, then blocks in `wait_agent` until its teammates report back,
+  while the teammates alternate model calls with `bash` and file writes. All
+  that time, the lead's context stays in the KV cache.
 
-**What would prove it wrong.** Active close to alive and a high overlap: the
-teammates compute together, the engine batches them, and the team uses the
-GPU well.
+So the effects in prior work should show up in multi-agent coding, and we want
+to show them on NL2Repo:
 
-## Data
-
-Every metric comes from the per-call records in `results.jsonl`: which agent
-made the call, its start and end time, its prompt tokens (and how many were
-cached), its output tokens, and the tools it called.
-
-## Example
-
-The numbers are made up so they can be checked by hand; the tool gives the
-same results. One task, 9 s. The lead spawns one worker and waits for it:
-
-| Time (s) | Lead | Worker |
-|---|---|---|
-| 0–1 | call: 950 prompt + 50 output tokens; calls `spawn_teammate`, `wait_agent` | – |
-| 1–3 | waits on the worker | call: 1,500 + 500; calls `bash` |
-| 3–6 | waits on the worker | `bash` runs |
-| 6–8 | waits on the worker | call: 2,500 (2,000 cached) + 500; reports back |
-| 8–9 | call: 1,100 (1,000 cached) + 100; merges | done |
+1. The team keeps more contexts in GPU memory than it computes with.
+2. Part of that memory is held only because agents wait on each other.
+3. The team's agents rarely call the model together, so the GPU cannot batch
+   them.
+4. Part of the GPU's compute goes to coordination, not to the task.
 
 ## Metrics
 
-### 1. Active vs alive agents
+All are computed from the team's own `results.jsonl` (each model call's agent,
+start and end, tokens and tool calls); no single-agent run is needed.
 
-An agent is *alive* from its first model call to its last, because its context
-stays in the KV cache all that time. It is *active* only while one of its calls
-runs. In the example, alive = (lead 9 s + worker 7 s) / 9 s = **1.78** and
-active = (lead 2 s + worker 4 s) / 9 s = **0.67**: GPU memory holds 1.78
-contexts while 0.67 compute. TokenCake observed the same: caches of agents
-stalled on tool calls sit idle in GPU memory [1].
+| # | Metric | Definition | Why | Ref. |
+|---|---|---|---|---|
+| 1 | Active vs alive agents | Mean number of the task's agents with a model call running (*active*), and between their first and last call (*alive*: context kept in the KV cache) | Alive counts the contexts held in GPU memory, active those using compute; the gap is memory without compute | [1] |
+| 2 | Memory idle while waiting on other agents | Share of the team's KV memory-time (context tokens × seconds kept) held while an agent waits on another agent, i.e. its last call used `wait_agent`, `spawn_teammate`, ... | This memory exists only because of the team: a single agent never waits on another agent | [1] [2] |
+| 3 | Overlap | Share of model-call time in which two or more of the task's agents call the model at once | Only overlapping calls can be batched; without overlap the team's parallelism never reaches the GPU | [3] |
+| 4 | Coordination share | Share of GPU work (uncached prompt tokens + output tokens) in calls that spawn, wait on, message or merge other agents | Compute spent on coordination is not spent on the task | [4] [5] |
+| 5 | Context still cached after a wait (optional) | Share of an agent's previous prompt still cached when it calls again; needs vLLM's `--enable-prompt-tokens-details` | Shows whether waiting gets contexts evicted, so the GPU recomputes them | [6] [7] |
 
-### 2. Memory idle while waiting on other agents
+A worked example of each, by hand: [metrics.md §5](metrics.md#worked-example).
 
-While the lead waits for the worker, its context sits in GPU memory and does
-nothing. This metric is the share of the team's KV memory spent like that. We
-count KV memory as tokens × seconds: after each call, an agent's context
-(prompt + output) stays in memory until its next call. We know an agent is
-waiting on another agent from the tool its last call used (`wait_agent`,
-`spawn_teammate`, ...).
+## Conclusion to share
 
-In the example the team holds 25,200 token·s (lead 1,000 × 8 s + 1,200 × 1 s,
-worker 2,000 × 5 s + 3,000 × 2 s). The lead holds its 1,000 tokens for the 7 s
-it waits in `wait_agent`, which is 7,000 token·s, so the metric is
-7,000 / 25,200 = **28%**. A single agent never waits on another agent, so this
-memory is spent only by a team. Keeping a waiting agent's KV can cost 41% of
-serving goodput [2].
+On one serving machine, a multi-agent coding team costs GPU memory, not
+compute. Its agents keep their contexts in the KV cache while they wait on
+tools and on each other, and they rarely call the model together, so the GPU
+cannot batch them. Serving such teams well is a memory problem: offload or drop
+a waiting agent's context, and bring it back before the agent resumes
+[1] [2] [6].
 
-### 3. Overlap
-
-The share of model-call time in which two or more agents of the task call the
-model at once; only then can the engine batch them. In the example the calls
-(0–1, 1–3, 6–8, 8–9 s) never overlap: **0%**, so the team's parallelism never
-reaches the GPU. In production, sibling agent requests also rarely overlap
-[3].
-
-### 4. Coordination share
-
-The share of the team's GPU work spent in calls that spawn, wait on, message
-or merge other agents. GPU work is the prompt tokens not cached plus the output
-tokens. In the example the lead's calls are coordination: 1,000 + 200 = 1,200
-of 4,200 (the worker does 3,000), so **29%**. Multi-agent systems pay such
-overhead on tool-heavy tasks [4], and a single agent matches them at equal
-token budgets [5].
-
-### Optional: context still cached after a wait
-
-The share of an agent's previous prompt that the engine still held when the
-agent called again. It shows whether waiting gets contexts evicted and
-recomputed [6] [7]. It needs vLLM's `--enable-prompt-tokens-details`, which the
-`k8s/serve_*.yaml` configs set.
-
-## Result
-
-| Metric | Expected | Example | NL2Repo |
-|---|---|---|---|
-| 1. Active vs alive agents | alive well above active | 0.67 active, 1.78 alive | pending |
-| 2. Memory idle while waiting on other agents | a large share | 28% | pending |
-| 3. Overlap | low | 0% | pending |
-| 4. Coordination share | a large share | 29% | pending |
-
-The example matches the claim on every metric. The NL2Repo column comes from
-`report` on the team's run.
+If the NL2Repo runs instead show active close to alive and a high overlap, the
+conclusion flips: the team batches well and uses the GPU better. The NL2Repo
+numbers are pending.
 
 ## How to run
 
@@ -119,14 +73,10 @@ python -m agent_cap.metrics report --results results/harbor/<team job>/results.j
 python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
 ```
 
-* **`report`** prints the four metrics first, then the details.
-* **`subagents`** breaks them down per agent and draws a timeline of one task:
-  calls, waits, the KV each agent keeps.
-
-Metrics 2 and 4 use the tool names each call made. DSH and CAPAgent record
-them; DSH runs made before that need a re-export with
-`python -m agent_cap.harbor export`. Exact definitions:
-[metrics.md §5](metrics.md#5-multi-agent-metrics).
+`report` prints the metrics; `subagents` breaks them down per agent and draws a
+timeline of one task. Metrics 2 and 4 need the tool names each call made: DSH
+and CAPAgent record them, and DSH runs made before that need a re-export with
+`python -m agent_cap.harbor export`.
 
 ## References
 

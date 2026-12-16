@@ -90,6 +90,31 @@ What these metrics are for, and the four that matter, are in
 also covers the per-agent view (`python -m agent_cap.metrics subagents`) and an
 optional concurrency sweep. The code is in `agent_cap/metrics`.
 
+### Worked example
+
+Made-up numbers, small enough to check by hand; `report` gives the same
+results. One task, 9 s; the lead spawns one worker and waits for it:
+
+| Time (s) | Lead | Worker |
+|---|---|---|
+| 0–1 | call: 950 prompt + 50 output tokens; calls `spawn_teammate`, `wait_agent` | – |
+| 1–3 | waits on the worker | call: 1,500 + 500; calls `bash` |
+| 3–6 | waits on the worker | `bash` runs |
+| 6–8 | waits on the worker | call: 2,500 (2,000 cached) + 500; reports back |
+| 8–9 | call: 1,100 (1,000 cached) + 100; merges | done |
+
+1. **Active vs alive agents.** Alive: lead 0–9 s + worker 1–8 s = 16 s, over
+   9 s = **1.78**. Active: lead 2 s + worker 4 s = 6 s, over 9 s = **0.67**.
+2. **Memory idle while waiting on other agents.** After each call, an agent's
+   context (prompt + output) stays in memory until its next call. Lead:
+   1,000 tokens × 8 s + 1,200 × 1 s = 9,200 token·s. Worker: 2,000 × 5 s +
+   3,000 × 2 s = 16,000. The lead's 1,000 tokens held during the 7 s in
+   `wait_agent` are 7,000 token·s: 7,000 / 25,200 = **28%**.
+3. **Overlap.** The calls (0–1, 1–3, 6–8, 8–9 s) never run together: **0%**.
+4. **Coordination share.** GPU work = uncached prompt + output tokens. Lead
+   (coordination): 1,000 + 200 = 1,200. Worker: 2,000 + 1,000 = 3,000.
+   1,200 / 4,200 = **29%**.
+
 ### How each agent uses the GPU
 
 ```bash
