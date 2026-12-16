@@ -13,12 +13,13 @@ extra memory.
 **How.** We run the same NL2Repo tasks with a single agent and with a team (a
 DSH lead with teammates, or an agent with subagents), on one model served by
 one vLLM instance on one machine, e.g. Qwen3.8-27B-FP8 on 2×H100 with tensor
-parallelism. Each step of the claim is measured by one metric:
+parallelism. Each step of the claim is measured by one metric. Metrics 1–4
+need only the team run; metric 5 also needs the single-agent run.
 
 | Step of the claim | Metric | Expected |
 |---|---|---|
 | The team keeps more contexts in memory than it computes with | 1. Active vs alive agents | alive well above active |
-| Much of that memory is held by agents waiting on each other, which a single agent never does | 2. Memory held waiting on other agents | a large share |
+| Much of that memory is held by agents waiting on each other, which a single agent never does | 2. Memory idle while waiting on other agents | a large share |
 | The agents rarely call the model together, so the engine cannot batch them | 3. Overlap | low |
 | Part of the compute goes to coordination, not to the task | 4. Coordination share | a large share |
 | Net result: the team saves less time than the memory it adds | 5. Speedup per memory | below 1 |
@@ -55,59 +56,55 @@ same results.
 
 ### 1. Active vs alive agents
 
-* **What.** An agent is *alive* from the start of its first call to the end of
-  its last: its context stays in the KV cache all that time. It is *active*
-  while one of its calls runs. Both are averaged over the task's time.
-* **Example.** Alive = (lead 9 s + worker 7 s) / 9 s = **1.78**.
-  Active = (lead 2 s + worker 4 s) / 9 s = **0.67**.
-* **Shows.** GPU memory holds 1.78 contexts on average, while 0.67 compute.
-* **Prior work.** Caches of agents stalled on long tool calls sit idle in GPU
-  memory [1].
+An agent is *alive* from its first model call to its last, because its context
+stays in the KV cache all that time. It is *active* only while one of its calls
+runs. In the example, alive = (lead 9 s + worker 7 s) / 9 s = **1.78** and
+active = (lead 2 s + worker 4 s) / 9 s = **0.67**: GPU memory holds 1.78
+contexts while 0.67 compute. TokenCake observed the same: caches of agents
+stalled on tool calls sit idle in GPU memory [1].
 
-### 2. Memory held waiting on other agents
+### 2. Memory idle while waiting on other agents
 
-* **What.** KV memory-time is context tokens × seconds kept. An agent's
-  context (prompt + output of its last call) is kept until its next call
-  starts. A wait counts as *waiting on agents* when the call before it used a
-  coordination tool such as `wait_agent` or `spawn_teammate`, or no tool;
-  otherwise it counts as waiting on tools. The metric is the share of the
-  team's memory-time held while waiting on agents.
-* **Example.** Lead: 1,000 tokens × 8 s + 1,200 × 1 s = 9,200 token·s, of
-  which 1,000 × 7 s = 7,000 in `wait_agent`. Worker: 2,000 × 5 s + 3,000 × 2 s
-  = 16,000 (6,000 of it while `bash` runs). Share = 7,000 / 25,200 = **28%**.
-* **Shows.** 28% of the team's memory is held by a lead that only waits. A
-  single agent has none.
-* **Prior work.** [1]; keeping a waiting agent's KV costs 41% of serving
-  goodput [2].
+While the lead waits for the worker, its context sits in GPU memory and does
+nothing. This metric is the share of the team's KV memory spent like that. We
+count KV memory as tokens × seconds: after each call, an agent's context
+(prompt + output) stays in memory until its next call. We know an agent is
+waiting on another agent from the tool its last call used (`wait_agent`,
+`spawn_teammate`, ...).
+
+In the example the team holds 25,200 token·s (lead 1,000 × 8 s + 1,200 × 1 s,
+worker 2,000 × 5 s + 3,000 × 2 s). The lead holds its 1,000 tokens for the 7 s
+it waits in `wait_agent`, which is 7,000 token·s, so the metric is
+7,000 / 25,200 = **28%**. A single agent never waits on another agent, so this
+memory is spent only by a team. Keeping a waiting agent's KV can cost 41% of
+serving goodput [2].
 
 ### 3. Overlap
 
-* **What.** Share of model-call time in which two or more of the task's agents
-  call the model at once: the only time the engine can batch them.
-* **Example.** The calls at 0–1, 1–3, 6–8 and 8–9 s never run together:
-  **0%**.
-* **Shows.** The team's parallelism does not reach the GPU.
-* **Prior work.** In production, sibling agent requests rarely overlap [3].
+The share of model-call time in which two or more agents of the task call the
+model at once; only then can the engine batch them. In the example the calls
+(0–1, 1–3, 6–8, 8–9 s) never overlap: **0%**, so the team's parallelism never
+reaches the GPU. In production, sibling agent requests also rarely overlap
+[3].
 
 ### 4. Coordination share
 
-* **What.** GPU work = prompt tokens not cached + output tokens. The metric is
-  the share spent in calls that spawn, wait on, message or merge other agents.
-* **Example.** Lead: 1,000 + 200 = 1,200. Worker: 2,000 + 1,000 = 3,000.
-  Share = 1,200 / 4,200 = **29%**.
-* **Shows.** 29% of the GPU work goes to coordination rather than code.
-* **Prior work.** Multi-agent systems incur overhead on tool-heavy tasks [4];
-  a single agent matches them at equal token budgets [5].
+The share of the team's GPU work spent in calls that spawn, wait on, message
+or merge other agents. GPU work is the prompt tokens not cached plus the output
+tokens. In the example the lead's calls are coordination: 1,000 + 200 = 1,200
+of 4,200 (the worker does 3,000), so **29%**. Multi-agent systems pay such
+overhead on tool-heavy tasks [4], and a single agent matches them at equal
+token budgets [5].
 
 ### 5. Speedup per memory
 
-* **What.** (single agent's time per task ÷ team's) ÷ (team's KV memory-time
-  per task ÷ single agent's).
-* **Example.** Single agent's memory-time: 1,000 × 4 s + 2,000 × 5 s +
-  2,500 × 1 s = 16,500. Speedup 12 / 9 = 1.33; memory 25,200 / 16,500 =
-  1.53×. Result 1.33 / 1.53 = **0.87**.
-* **Shows.** Below 1: the team takes more extra memory than the time it saves.
-* **Prior work.** [4]; report accuracy together with cost [6].
+How much faster the team is than the single agent, divided by how much more
+KV memory it uses. This is the only metric that needs the single-agent run
+(on the same tasks). In the example the single agent takes 12 s and holds
+16,500 token·s (1,000 × 4 s + 2,000 × 5 s + 2,500 × 1 s); the team takes 9 s
+and holds 25,200. Speedup 12 / 9 = 1.33, memory 25,200 / 16,500 = 1.53×,
+result 1.33 / 1.53 = **0.87**. Below 1, the team adds more memory than the time
+it saves. Report it with the accuracy change [6].
 
 ### Optional: context still cached after a wait
 
@@ -121,7 +118,7 @@ recomputed [7] [8]. It needs vLLM's `--enable-prompt-tokens-details`, which the
 | Metric | Expected | Example | NL2Repo |
 |---|---|---|---|
 | 1. Active vs alive agents | alive well above active | 0.67 active, 1.78 alive | pending |
-| 2. Memory held waiting on other agents | a large share | 28% | pending |
+| 2. Memory idle while waiting on other agents | a large share | 28% | pending |
 | 3. Overlap | low | 0% | pending |
 | 4. Coordination share | a large share | 29% | pending |
 | 5. Speedup per memory | below 1 | 0.87 | pending |
@@ -139,7 +136,9 @@ python -m agent_cap.metrics report --results results/harbor/<team job>/results.j
 python -m agent_cap.metrics subagents --results results/harbor/<team job>/results.jsonl
 ```
 
-* **`report`** prints the five metrics first, then the details.
+* **`report`** prints the five metrics first, then the details. `--baseline`
+  is the single-agent run on the same tasks; without it, `report` prints
+  metrics 1–4 only.
 * **`subagents`** breaks them down per agent and draws a timeline of one task:
   calls, waits, the KV each agent keeps.
 

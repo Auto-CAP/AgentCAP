@@ -536,7 +536,7 @@ REPORT = [
     ("Multi-agent metrics (docs/multi_agent.md)", None, ""),
     ("1. active agents (in a model call), mean", "multi_agent.agents_in_calls", ""),
     ("   alive agents (context kept), mean", "multi_agent.agents_alive", ""),
-    ("2. memory held waiting on other agents", "kv_waiting_agents_share", "pct"),
+    ("2. memory idle while waiting on other agents", "kv_waiting_agents_share", "pct"),
     ("3. overlap (2+ agents calling at once)", "multi_agent.overlap_share", "pct"),
     ("4. coordination share of GPU work", "multi_agent.coordination_work_share", "pct"),
     ("5. speedup per memory (needs --baseline)", "cmp.speedup_per_memory", ""),
