@@ -9,6 +9,8 @@ From request times and tokens only (``results.jsonl``), per agent:
 * the mean number of requests in flight during its calls: how much it was
   batched with others;
 * prefill tokens computed (prompt minus cached), cached tokens, decode tokens;
+* how much of its context the prefix cache still held when it called again
+  after a wait (``kept``; see ``agent_cap.metrics.team.cache_reuse``);
 * KV held (context tokens x time; see ``agent_cap.metrics.team.kv_holds``).
 
 ``timeline`` draws one task: a lane per agent, its calls (prefill, decode) and
@@ -81,6 +83,9 @@ def agent_usage(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             elif state == "agents":
                 a["wait_agents_s"] += (e - s) / 1000.0
             a["kv_token_s"] += ctx * (e - s) / 1000.0
+    from agent_cap.metrics.team import cache_reuse
+
+    kept_by_role = cache_reuse(rows).get("resume_hit_by_role") or {}
     gpu_total = sum(a["gpu_s"] for a in agents.values()) or 1.0
     kv_total = sum(a["kv_token_s"] for a in agents.values()) or 1.0
     out: Dict[str, Any] = {}
@@ -100,6 +105,7 @@ def agent_usage(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "decode_tokens_per_task": round(a["decode_tokens"] / n),
             "kv_token_s_per_task": round(a["kv_token_s"] / n),
             "kv_share": round(a["kv_token_s"] / kv_total, 4),
+            "context_kept_after_wait": kept_by_role.get(role),
         }
     order = sorted(out, key=lambda r: min((q["start"] for _, _, q in per_req if q["role"] == r), default=0.0))
     return {role: out[role] for role in order}
@@ -107,13 +113,15 @@ def agent_usage(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
 
 def format_usage(usage: Mapping[str, Mapping[str, Any]]) -> str:
     head = (f"{'agent':12s} {'tasks':>5s} {'req/task':>8s} {'in calls':>9s} {'wait tools':>10s} {'wait agents':>11s} "
-            f"{'GPU s (est)':>11s} {'GPU share':>9s} {'batched':>7s} {'prefill tok':>11s} {'decode tok':>10s} {'KV share':>8s}")
+            f"{'GPU s (est)':>11s} {'GPU share':>9s} {'batched':>7s} {'prefill tok':>11s} {'decode tok':>10s} {'KV share':>8s} "
+            f"{'kept':>5s}")
     lines = [head, "(seconds and tokens per task in which the agent appears)"]
     for role, u in usage.items():
         lines.append(f"{role:12s} {u['tasks']:>5d} {u['requests_per_task']:>8g} {u['call_s_per_task']:>9g} "
                      f"{u['wait_tools_s_per_task']:>10g} {u['wait_agents_s_per_task']:>11g} {u['gpu_s_per_task']:>11g} "
                      f"{u['gpu_share']:>9.1%} {u['batched_with'] if u['batched_with'] is not None else '-':>7} "
-                     f"{u['prefill_tokens_per_task']:>11,} {u['decode_tokens_per_task']:>10,} {u['kv_share']:>8.1%}")
+                     f"{u['prefill_tokens_per_task']:>11,} {u['decode_tokens_per_task']:>10,} {u['kv_share']:>8.1%} "
+                     f"{format(u['context_kept_after_wait'], '.0%') if u.get('context_kept_after_wait') is not None else '-':>5s}")
     return "\n".join(lines)
 
 

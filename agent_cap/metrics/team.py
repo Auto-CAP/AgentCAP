@@ -174,6 +174,63 @@ def demand_curve(rows: Sequence[Mapping[str, Any]], capacity_tokens: Optional[in
     return out
 
 
+WAIT_BUCKETS = ((10_000.0, "<10s"), (60_000.0, "10s-1min"), (300_000.0, "1-5min"), (float("inf"), ">5min"))
+
+
+def cache_reuse(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """How much of an agent's context the prefix cache still holds when it calls again, and
+    how much of a subagent's first prompt was already cached (shared with other agents).
+
+    An agent's context only grows, so its previous prompt is a prefix of its next
+    one. After a wait, ``min(cached tokens, previous prompt) / previous prompt`` is
+    the share of its context the engine kept; the rest it recomputed. Needs cached
+    tokens in the usage (vLLM ``--enable-prompt-tokens-details``).
+    """
+    buckets = {label: [0.0, 0.0] for _, label in WAIT_BUCKETS}
+    kinds = {"tools": [0.0, 0.0], "agents": [0.0, 0.0]}
+    roles: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0.0])
+    first = [0.0, 0.0]
+    recompute = 0.0
+    reported = False
+    for row in rows:
+        reqs = sorted(requests_of(row), key=lambda r: r["start"])
+        reported = reported or any(r["cached"] for r in reqs)
+        by_role: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in reqs:
+            by_role[r["role"]].append(r)
+        lead = reqs[0]["role"] if reqs else None
+        for role, rs in by_role.items():
+            if role != lead:  # a subagent's first call: what it found cached from the others
+                first[0] += min(rs[0]["cached"], rs[0]["input"])
+                first[1] += rs[0]["input"]
+            for prev, cur in zip(rs, rs[1:]):
+                gap, reusable = cur["start"] - prev["end"], prev["input"]
+                if gap < 0 or reusable <= 0:
+                    continue
+                kept = min(cur["cached"], reusable)
+                recompute += reusable - kept
+                label = next(lbl for limit, lbl in WAIT_BUCKETS if gap < limit)
+                for acc in (buckets[label], roles[role]):
+                    acc[0] += kept
+                    acc[1] += reusable
+                kind = _wait_kind(prev)
+                if kind in kinds:
+                    kinds[kind][0] += kept
+                    kinds[kind][1] += reusable
+    if not reported:
+        return {"reported": False}
+    total = [sum(v[0] for v in buckets.values()), sum(v[1] for v in buckets.values())]
+    return {
+        "reported": True,
+        "resume_hit": _ratio(total[0], total[1]),
+        "resume_hit_by_wait": {label: _ratio(*v) for label, v in buckets.items() if v[1]},
+        "resume_hit_by_wait_kind": {kind: _ratio(*v) for kind, v in kinds.items() if v[1]},
+        "resume_hit_by_role": {role: _ratio(*v) for role, v in roles.items() if v[1]},
+        "recomputed_after_wait_per_task": _ratio(recompute, len(rows), 0),
+        "subagent_first_call_hit": _ratio(*first) if first[1] else None,
+    }
+
+
 def task_metrics(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Per-task request duty (GAR) and parallelism."""
     iv = [(r["start"], r["end"]) for r in requests_of(row)]
@@ -270,6 +327,7 @@ def job_metrics(
         "kv_waiting_agents_share": _ratio(kv_wait_agents, kv_total),
         "kv_demand": demand_curve(rows, capacity),
         "io_ratio": _ratio(all_in, all_out, 1),
+        "cache_reuse": cache_reuse(rows),
         "parallelism": _ratio(sum_ms, union_ms, 2),
         # conclusion
         "gpu_hours_per_solved": _ratio(gpu_h, passed) if gpu_h is not None else None,
@@ -357,6 +415,15 @@ def job_from_results(
 # Text report
 # --------------------------------------------------------------------------- #
 
+def _get(d: Mapping[str, Any], key: str) -> Any:
+    """``a.b.c`` lookups into nested dicts."""
+    for part in key.split("."):
+        if not isinstance(d, Mapping):
+            return None
+        d = d.get(part)
+    return d
+
+
 def _fmt(v: Any, kind: str = "") -> str:
     if v is None:
         return "-"
@@ -388,6 +455,12 @@ REPORT = [
     ("   of which waiting on other agents", "kv_waiting_agents_share", "pct"),
     ("   parallelism (requests in flight)", "parallelism", ""),
     ("   input:output tokens", "io_ratio", ""),
+    ("4. Does the prefix cache survive the waits?", None, ""),
+    ("   context still cached after a wait", "cache_reuse.resume_hit", "pct"),
+    ("   ... after waiting on tools", "cache_reuse.resume_hit_by_wait_kind.tools", "pct"),
+    ("   ... after waiting on other agents", "cache_reuse.resume_hit_by_wait_kind.agents", "pct"),
+    ("   context recomputed after waits / task", "cache_reuse.recomputed_after_wait_per_task", "int"),
+    ("   subagents' first prompt already cached", "cache_reuse.subagent_first_call_hit", "pct"),
     ("Conclusion", None, ""),
     ("   GPU-hours per solved task", "gpu_hours_per_solved", ""),
     ("   solved tasks per GPU-hour", "solved_per_gpu_hour", ""),
@@ -403,8 +476,12 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
         if key is None:
             lines.append(label)
             continue
-        lines.append(f"{label:40s}" + "".join(f"{_fmt(d.get(key), kind):>14s}" for _, d in cols))
+        lines.append(f"{label:40s}" + "".join(f"{_fmt(_get(d, key), kind):>14s}" for _, d in cols))
     for name, d in cols:
+        by_wait = (d.get("cache_reuse") or {}).get("resume_hit_by_wait") or {}
+        if by_wait:
+            lines.append(f"   {name}: context still cached, by wait length: "
+                         + ", ".join(f"{k} {v:.0%}" for k, v in by_wait.items()))
         demand = d.get("kv_demand") or {}
         if demand.get("capacity_tokens"):
             lines.append(f"   {name}: peak KV demand {demand['peak_tokens']:,} tokens = "
@@ -431,5 +508,5 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
     return "\n".join(lines)
 
 
-__all__ = ["agent_interval_ms", "compare", "demand_curve", "format_report", "job_from_results", "job_metrics",
+__all__ = ["agent_interval_ms", "cache_reuse", "compare", "demand_curve", "format_report", "job_from_results", "job_metrics",
            "kv_demand", "kv_holds", "load_rows", "task_metrics"]

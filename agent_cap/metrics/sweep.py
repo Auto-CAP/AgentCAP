@@ -31,7 +31,7 @@ COLUMNS = [
     "gpu_hours_per_solved", "tokens_per_task", "request_duty", "engine_busy_fraction", "mfu", "achieved_tflops_per_gpu",
     "kv_usage_p95", "kv_full_fraction", "preemptions_per_task", "engine_prefix_hit_rate",
     "recomputed_prefill_per_solved", "kv_token_s_per_task", "kv_token_s_per_solved", "kv_waiting_share",
-    "kv_waiting_agents_share", "parallelism",
+    "kv_waiting_agents_share", "parallelism", "resume_hit", "recomputed_after_wait_per_task",
     "peak_over_capacity", "time_over_capacity",
 ]
 _NAME = re.compile(r"^(?:sweep-)?(?P<config>.+?)-c(?P<c>\d+)(?:-|$)")
@@ -52,6 +52,8 @@ def sweep_rows(results: Sequence[Path], **opts: Any) -> List[Dict[str, Any]]:
         row = {"config": config, "concurrency": conc, **{k: job.get(k) for k in COLUMNS if k in job},
                "peak_over_capacity": demand.get("peak_over_capacity"),
                "time_over_capacity": demand.get("time_over_capacity"),
+               "resume_hit": (job.get("cache_reuse") or {}).get("resume_hit"),
+               "recomputed_after_wait_per_task": (job.get("cache_reuse") or {}).get("recomputed_after_wait_per_task"),
                "by_role": job.get("by_role") or {}}
         rows.append(row)
     rows.sort(key=lambda r: (r["config"], r["concurrency"] if r["concurrency"] is not None else 1 << 30))

@@ -241,3 +241,22 @@ def test_subagents_cli(tmp_path, capsys):
     assert metrics_main(["subagents", "--results", str(tmp_path / "results.jsonl"), "--no-plot"]) == 0
     assert "lead" in json.loads((tmp_path / "subagents.json").read_text())
     assert "GPU share" in capsys.readouterr().out
+
+
+def test_cache_reuse_after_waits_and_across_agents():
+    from agent_cap.metrics.team import cache_reuse
+
+    row = {"task_id": "t", "turn_stats": [
+        dict(req("lead", 0, 1, 1000, 0, 10), tool_names=["bash"]),
+        dict(req("worker1", 0.5, 1, 800, 600, 10), tool_names=["bash"]),
+        dict(req("lead", 3, 1, 1500, 900, 10), tool_names=["wait_agent"]),   # 2 s after a tool: kept 900 of 1000
+        dict(req("lead", 124, 1, 2000, 300, 10), tool_names=[]),            # 120 s waiting on agents: 300 of 1500
+    ]}
+    c = cache_reuse([row])
+    assert c["reported"] and c["resume_hit"] == round(1200 / 2500, 4)
+    assert c["resume_hit_by_wait"] == {"<10s": 0.9, "1-5min": 0.2}
+    assert c["resume_hit_by_wait_kind"] == {"tools": 0.9, "agents": 0.2}
+    assert c["recomputed_after_wait_per_task"] == 100 + 1200 and c["subagent_first_call_hit"] == 0.75
+    assert c["resume_hit_by_role"] == {"lead": round(1200 / 2500, 4)}
+    assert cache_reuse([team_row()])["reported"] is True
+    assert cache_reuse([{"turn_stats": [req("a", 0, 1, 10, 0, 1)]}]) == {"reported": False}
