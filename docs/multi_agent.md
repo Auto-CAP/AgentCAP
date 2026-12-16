@@ -155,16 +155,20 @@ Exact definitions, including the edge cases:
    python -m agent_cap.metrics report --results results/harbor/<job>/results.jsonl --gpus 2
    ```
 
-## Conclusion to share
+## Potential conclusions
 
-- A coding team keeps many contexts in GPU memory, but only about one computes at a time.
-- Much of that memory belongs to agents waiting on each other, e.g. a lead in `wait_agent`.
-- Teammates rarely call the model together: more teammates add memory, not batching.
-- Part of the GPU's compute goes to coordination, not to code.
-- So on one machine a team is limited by memory, not compute: offload waiting agents' KV caches, and run more tasks at once rather than more teammates [1] [6].
+1. **Either** a team keeps many contexts in GPU memory while only about one
+   computes, **or** most of its contexts are computing.
+2. **Either** much of that memory belongs to agents waiting on each other
+   (a lead in `wait_agent`), **or** little does.
+3. **Either** teammates rarely call the model together, so more teammates add
+   memory but no batching, **or** they often do, so more teammates fill the GPU.
+4. **Either** a sizeable part of the compute goes to coordination, **or**
+   nearly all of it goes to the task.
 
-If the data show the opposite (most contexts computing, calls overlapping), the
-team uses the GPU well and compute is the limit.
+Overall, **either** a team on one machine is limited by memory: offload waiting
+agents' KV caches, and run more tasks rather than more teammates [1] [6].
+**Or** it is limited by compute, and more teammates use the GPU better.
 
 ## References
 
