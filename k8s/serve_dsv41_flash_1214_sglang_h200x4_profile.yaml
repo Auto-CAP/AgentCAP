@@ -1,0 +1,129 @@
+# Serve deepseek-ai/DeepSeek-V4.1-Flash-1214 (510 GB) with SGLang v1.0.0-cu130 on 4x H200 141GB (TP=4, EP=4, NodePort)
+# with Torch (Kineto) kernel profiling enabled (SGLANG_TORCH_PROFILER_DIR + --admin-api-key).
+#
+#   kubectl -n eidf230ns create -f k8s/serve_dsv41_flash_1214_sglang_h200x4_profile.yaml
+#   kubectl -n eidf230ns logs -l app=sglang-dsv41-flash-1214 -f
+#   bash k8s/port_forward_llm.sh sglang-dsv41-flash-1214 30000
+#
+# Stop (frees the 4 GPUs):
+#   kubectl -n eidf230ns delete job -l app=sglang-dsv41-flash-1214
+#   kubectl -n eidf230ns delete svc sglang-dsv41-flash-1214
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: sglang-dsv41-flash-1214-h200x4-
+  namespace: eidf230ns
+  labels:
+    app: sglang-dsv41-flash-1214
+    kueue.x-k8s.io/queue-name: eidf230ns-user-queue
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels:
+        app: sglang-dsv41-flash-1214
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvidia.com/gpu.product: NVIDIA-H200
+      securityContext:
+        fsGroup: 2000
+        fsGroupChangePolicy: OnRootMismatch
+      volumes:
+        - name: llm-cache
+          persistentVolumeClaim:
+            claimName: llm-cache-pvc
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Gi
+      containers:
+        - name: sglang
+          image: lmsysorg/sglang:v1.0.0-cu130@sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              nvidia-smi -L
+              df -h /workspace /dev/shm || true
+              python3 -c "import sglang; print('sglang:', sglang.__version__)" || true
+
+              MODEL_ID="deepseek-ai/DeepSeek-V4.1-Flash-1214"
+              MODEL_DIR="/workspace/models/DeepSeek-V4.1-Flash-1214"
+              TRACE_DIR="/workspace/traces/dsv41_flash_1214"
+              mkdir -p "$MODEL_DIR" "$TRACE_DIR"
+
+              echo "[$(date -u +%FT%TZ)] Verifying ${MODEL_ID} at ${MODEL_DIR} ..."
+              python3 - "$MODEL_ID" "$MODEL_DIR" <<'PY'
+              import sys
+              from huggingface_hub import snapshot_download
+              model_id, local_dir = sys.argv[1], sys.argv[2]
+              path = snapshot_download(repo_id=model_id, local_dir=local_dir, max_workers=16)
+              print(f"Downloaded/verified {model_id} at {path}")
+              PY
+
+              export SGLANG_TORCH_PROFILER_DIR="$TRACE_DIR"
+              mkdir -p /workspace/sglang-cache /root/.cache
+              ln -sfn /workspace/sglang-cache /root/.cache/sglang
+
+              echo "[$(date -u +%FT%TZ)] Starting SGLang server for ${MODEL_ID} (4x H200, TP=4, EP=4, CPU Engram) ..."
+              exec python3 -m sglang.launch_server \
+                --model-path "$MODEL_DIR" \
+                --served-model-name "$MODEL_ID" \
+                --trust-remote-code \
+                --host 0.0.0.0 --port 8000 \
+                --tp 4 \
+                --ep-size 4 \
+                --mem-fraction-static 0.80 \
+                --attention-backend dsv4 \
+                --moe-runner-backend flashinfer_mxfp4 \
+                --engram-config '{"placement": "cpu"}' \
+                --cuda-graph-max-bs-decode 32 \
+                --reasoning-parser auto \
+                --tool-call-parser auto \
+                --admin-api-key "${SGLANG_ADMIN_API_KEY:-agentcap-prof}"
+          ports:
+            - containerPort: 8000
+          env:
+            - name: HF_HOME
+              value: /workspace/hf_cache
+            - name: HF_HUB_ENABLE_HF_TRANSFER
+              value: "1"
+            - name: HF_XET_HIGH_PERFORMANCE
+              value: "1"
+            - name: SGLANG_TORCH_PROFILER_DIR
+              value: /workspace/traces/dsv41_flash_1214
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /workspace/flashinfer-cache
+            - name: TRITON_CACHE_DIR
+              value: /workspace/triton-cache
+          resources:
+            requests:
+              cpu: "16"
+              memory: 232Gi
+              nvidia.com/gpu: "4"
+            limits:
+              cpu: "48"
+              memory: 880Gi
+              nvidia.com/gpu: "4"
+          volumeMounts:
+            - name: llm-cache
+              mountPath: /workspace
+            - name: dshm
+              mountPath: /dev/shm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-dsv41-flash-1214
+  namespace: eidf230ns
+spec:
+  selector:
+    app: sglang-dsv41-flash-1214
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: NodePort

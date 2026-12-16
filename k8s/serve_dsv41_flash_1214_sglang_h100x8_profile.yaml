@@ -2,19 +2,19 @@
 # with Torch (Kineto) kernel profiling enabled (SGLANG_TORCH_PROFILER_DIR).
 #
 #   kubectl -n eidf230ns create -f k8s/serve_dsv41_flash_1214_sglang_h100x8_profile.yaml
-#   kubectl -n eidf230ns logs -l app=sglang-dsv41-flash-1214-h100 -f
-#   bash k8s/port_forward_llm.sh sglang-dsv41-flash-1214-h100 30000
+#   kubectl -n eidf230ns logs -l app=sglang-dsv41-flash-1214 -f
+#   bash k8s/port_forward_llm.sh sglang-dsv41-flash-1214 30000
 #
 # Stop (frees the 8 GPUs):
-#   kubectl -n eidf230ns delete job -l app=sglang-dsv41-flash-1214-h100
-#   kubectl -n eidf230ns delete svc sglang-dsv41-flash-1214-h100
+#   kubectl -n eidf230ns delete job -l app=sglang-dsv41-flash-1214
+#   kubectl -n eidf230ns delete svc sglang-dsv41-flash-1214
 apiVersion: batch/v1
 kind: Job
 metadata:
-  generateName: sglang-dsv41-flash-1214-h100-
+  generateName: sglang-dsv41-flash-1214-h100x8-
   namespace: eidf230ns
   labels:
-    app: sglang-dsv41-flash-1214-h100
+    app: sglang-dsv41-flash-1214
     kueue.x-k8s.io/queue-name: eidf230ns-user-queue
 spec:
   backoffLimit: 0
@@ -22,7 +22,7 @@ spec:
   template:
     metadata:
       labels:
-        app: sglang-dsv41-flash-1214-h100
+        app: sglang-dsv41-flash-1214
     spec:
       restartPolicy: Never
       nodeSelector:
@@ -72,10 +72,6 @@ spec:
               export SGLANG_TORCH_PROFILER_DIR="$TRACE_DIR"
               mkdir -p /workspace/sglang-cache /root/.cache
               ln -sfn /workspace/sglang-cache /root/.cache/sglang
-              if [ -x "${TRACE_DIR}/launch_override.sh" ]; then
-                echo "[$(date -u +%FT%TZ)] Executing ${TRACE_DIR}/launch_override.sh"
-                exec "${TRACE_DIR}/launch_override.sh" "$MODEL_DIR" "$MODEL_ID"
-              fi
 
               echo "[$(date -u +%FT%TZ)] Starting SGLang server for ${MODEL_ID} (TP=8, EP=8, CPU Engram) ..."
               exec python3 -m sglang.launch_server \
@@ -110,8 +106,8 @@ spec:
               value: /workspace/triton-cache
           resources:
             requests:
-              cpu: "24"
-              memory: 256Gi
+              cpu: "16"
+              memory: 232Gi
               nvidia.com/gpu: "8"
             limits:
               cpu: "48"
@@ -126,11 +122,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: sglang-dsv41-flash-1214-h100
+  name: sglang-dsv41-flash-1214
   namespace: eidf230ns
 spec:
   selector:
-    app: sglang-dsv41-flash-1214-h100
+    app: sglang-dsv41-flash-1214
   ports:
     - port: 8000
       targetPort: 8000
