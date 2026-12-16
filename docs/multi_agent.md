@@ -30,14 +30,22 @@ In a DSH coding team:
 * The teammates alternate model calls with `bash` and file writes, so they
   also spend part of their time waiting, on tools.
 
-So the effects in prior work should show up in multi-agent coding, and we want
-to show them on NL2Repo:
+On NL2Repo we want to see which way each of these goes:
 
-1. The team keeps more contexts in GPU memory than it computes with.
-2. Part of that memory is held only because agents wait on each other.
-3. The team's agents rarely call the model together, so the GPU cannot batch
-   them.
-4. Part of the GPU's compute goes to coordination, not to the task.
+1. **Memory vs compute.** Either the team keeps many contexts in GPU memory
+   while few of them compute, or most of its contexts are computing most of
+   the time.
+2. **What the memory waits on.** Either much of it is held while agents wait
+   on each other, or it is held while they compute or wait on tools, as with a
+   single agent.
+3. **Batching.** Either the agents call the model one after another, so the
+   GPU cannot batch them, or they call it together and the GPU batches them.
+4. **Where compute goes.** Either a sizeable part goes to coordination
+   (spawning, waiting on, merging other agents), or nearly all of it goes to
+   the task.
+
+Prior work points to the first way for 1, 3 and 4 [1] [3] [4]. Question 2
+is specific to teams: prior work looks at agents waiting on tools.
 
 ## Metrics
 
@@ -56,16 +64,12 @@ A worked example of each, by hand: [metrics.md §5](metrics.md#worked-example).
 
 ## Conclusion to share
 
-On one serving machine, a multi-agent coding team costs GPU memory, not
-compute. Its agents keep their contexts in the KV cache while they wait on
-tools and on each other, and they rarely call the model together, so the GPU
-cannot batch them. Serving such teams well is a memory problem: offload or drop
-a waiting agent's context, and bring it back before the agent resumes
-[1] [2] [6].
-
-If the NL2Repo runs instead show active close to alive and a high overlap, the
-conclusion flips: the team batches well and uses the GPU better. The NL2Repo
-numbers are pending.
+Which way the four go. If they go the first way, a multi-agent coding team on
+one serving machine costs GPU memory, not compute, and serving it well is a
+memory problem: offload or drop a waiting agent's context, and bring it back
+before the agent resumes [1] [2] [6]. If they go the second way, the team keeps
+the GPU busy and batched, and splitting a task across agents also makes better
+use of the machine. The NL2Repo numbers are pending.
 
 ## How to run
 
