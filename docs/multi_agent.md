@@ -77,48 +77,66 @@ no code.
 
 ## How each metric is computed
 
-Each model call in `results.jsonl` gives: the agent, start $s$, end $e$,
-prompt tokens $p$ (of which $c$ cached), output tokens $o$, and the tools it
-called. $s'$ is the start of the same agent's next call; $T$ is the task's time.
+All four come from the model calls recorded in `results.jsonl`: which agent
+made each call, when it started and ended, how many tokens it read and wrote,
+and which tools it called. The examples use the figure above.
 
-**1. Active vs alive agents**
+### 1. Active vs alive agents
 
-$$\text{alive} = \frac{1}{T}\sum_{\text{agents}} (\text{last } e - \text{first } s) \qquad \text{active} = \frac{1}{T}\sum_{\text{agents}} \text{time in calls}$$
+Second by second, count two things:
 
-Both are the average number of agents over the task, i.e. the area under the
-line in panel b of the figure divided by the task's 10 s:
+- **alive**: agents whose context sits in the KV cache, from their first model
+  call to their last;
+- **active**: agents in a model call, i.e. using the GPU.
 
-- alive: lead 10 s + teammate 1 7 s + teammate 2 7 s = 24 agent·s, over 10 s
-  = **2.4**. On average, 2.4 contexts sit in the KV cache.
-- active: lead 2 s + 4 s + 4 s in calls = 10 agent·s, over 10 s = **1.0**. On
-  average, 1 agent is computing.
+Then average each count over the task:
 
-So only 1.0 / 2.4 = 42% of the contexts held are in use at any moment.
+| Second | 0–1 | 1–2 | 2–3 | 3–4 | 4–5 | 5–6 | 6–7 | 7–8 | 8–9 | 9–10 | Average |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Alive | 1 | 2 | 3 | 3 | 3 | 3 | 3 | 3 | 2 | 1 | **2.4** |
+| Active | 1 | 1 | 2 | 1 | 0 | 0 | 1 | 2 | 1 | 1 | **1.0** |
 
-**2. Memory idle waiting on other agents**
+On average, 2.4 contexts sit in GPU memory, but only 1 agent uses the GPU.
 
-After each call, the agent's context ($p + o$ tokens) stays cached until $s'$.
+### 2. Memory idle while waiting on other agents
 
-$$\text{metric} = \frac{\sum_{\text{waits on agents}} (p + o)(s' - e)}{\sum_{\text{calls}} (p + o)(s' - s)}$$
+An agent's memory use is the size of its context in tokens times how long it
+is kept: 1,000 tokens kept for 8 s count as 8,000 token-seconds. After each
+call, the agent keeps its context (the call's prompt plus its output) until its
+next call.
 
-A wait is on another agent when the call before it used `wait_agent`,
-`spawn_teammate`, ... or no tool. Example: 19%.
+1. Add up every agent's memory use over the task.
+2. Add up the part used while an agent waits on another agent, e.g. the lead
+   in `wait_agent`.
+3. Divide the second by the first.
 
-**3. Overlap**
+In the example:
 
-$$\text{overlap} = \frac{\text{time with 2 or more calls running}}{\text{time with at least 1 call running}}$$
+- the lead keeps 1,000 tokens for 9 s, then 1,500 tokens for 1 s: 10,500;
+- each teammate keeps 2,000 tokens for 5 s, then 3,000 tokens for 2 s: 16,000;
+- the total is 42,500, and the lead waiting in `wait_agent` (1,000 tokens for
+  8 s) is 8,000 of it: **19%**.
 
-Example: 2 s of 8 s = 25% (shaded in the figure).
+### 3. Overlap
 
-**4. Coordination share**
+Of the time in which at least one agent calls the model, the share in which
+two or more do. Only then can the GPU batch them.
 
-$$\text{share} = \frac{\sum_{\text{coordination calls}} (p - c + o)}{\sum_{\text{calls}} (p - c + o)}$$
+From the table above: at least one agent is active in 8 of the 10 seconds, and
+two are in 2 of them (2–3 s and 7–8 s): 2 / 8 = **25%**.
 
-Coordination calls are the lead's, and any call that uses a coordination tool.
-Example: 20%.
+### 4. Coordination share
 
-The example's token counts, worked out by hand:
-[metrics.md §5](metrics.md#worked-example).
+The GPU's work in a call is the tokens it has to process: the prompt tokens
+not already cached, plus the output tokens. The metric is the share of that
+work spent in coordination calls: the lead's calls that spawn, wait on and
+merge its teammates.
+
+In the example, the lead's two calls process 1,000 + 500 = 1,500 tokens, and
+each teammate's two calls 2,000 + 1,000 = 3,000: 1,500 / 7,500 = **20%**.
+
+Exact definitions, including the edge cases:
+[metrics.md §5](metrics.md#definitions).
 
 ## How we measure
 
