@@ -50,40 +50,83 @@ faster than 4 s, **2.5×**.
 
 ### Metrics
 
-| Metric | What it tells |
-|---|---|
-| Task speedup on GPU B over GPU A, measured | The answer |
-| Call speedup on GPU B, for prefill and for decode | How much faster the GPU itself runs these calls |
-| Task speedup predicted from GPU A's trace, and its error | Whether the critical path explains the speedup; if it does, GPUs you do not have can be predicted |
-| GPU share of the critical path, as prefill and decode | Why: how much of a task's time any GPU can shorten |
-| Task speedup with an infinitely fast GPU | The most any GPU can give |
+| # | Metric | What it tells |
+|---|---|---|
+| 1 | Measured task speedup | The answer: how much faster the team finishes on GPU B |
+| 2 | Call speedup, for prefill and for decode | How much faster GPU B itself runs this team's model calls |
+| 3 | GPU share of the critical path | Why: how much of the task's time a GPU can shorten at all |
+| 4 | Predicted task speedup, and its error | Whether the critical path explains the speedup; if it does, GPUs you do not have can be predicted |
+| 5 | Task speedup with an infinitely fast GPU | The most any GPU can give |
 
-### How it is computed
+### How each metric is computed
 
 From the model calls each run made, recorded in `results.jsonl`: which agent
 made each call, when it started, produced its first token and ended, how many
 tokens it read and wrote, and which tools it called.
 
-1. **Measured speedup.** Task time on GPU A ÷ task time on GPU B, over the
-   tasks both runs did.
-2. **Call speedup.** Prefill seconds per prompt token, and decode seconds per
-   output token, on GPU A ÷ on GPU B.
-3. **Who waits on whom.** An agent's call follows its own previous call, after
+The examples use the task in the figure as the run on GPU A (10 s). Suppose
+GPU B runs every call twice as fast and finishes the same task in 7.2 s.
+
+#### 1. Measured task speedup
+
+Task time on GPU A ÷ task time on GPU B, summed over the tasks both runs did;
+a task run several times counts with its mean. Task time is the agent's run in
+Harbor, from start-up to wrap-up.
+
+Example: 10 s ÷ 7.2 s = **1.39×**.
+
+#### 2. Call speedup, for prefill and for decode
+
+- Prefill: time to the first token ÷ the prompt tokens not already cached,
+  summed over all calls: seconds per prompt token. On GPU A ÷ on GPU B.
+- Decode: time after the first token ÷ the output tokens, summed over all
+  calls: seconds per output token. On GPU A ÷ on GPU B.
+
+Example: prefill 0.112 ms per prompt token on A, 0.056 on B: **2.0×**. Decode
+4.37 ms per output token on A, 2.19 on B: **2.0×**.
+
+#### 3. GPU share of the critical path
+
+1. **Who waits on whom.** An agent's call follows its own previous call, after
    the tools that call ran. When the previous call handed work to others
    (`wait_agent`, `spawn_teammate`, ...), it follows the last call of each
    teammate that ended during the wait. A teammate's first call follows the
    call that spawned it.
-4. **The critical path.** Walk back from the call that ends last, each time to
-   the step that finished last before it. Its parts are model calls (prefill
-   up to the first token, decode after it), tools, hand-offs between agents,
-   and the harness's start-up and wrap-up.
-5. **Predicted speedup.** Replay GPU A's tasks with each call's prefill and
-   decode shortened by the call speedup, and everything else unchanged,
-   keeping who waits on whom. The critical path can move to another chain.
-   Predicted speedup = task time on GPU A ÷ task time in the replay.
+2. **The critical path.** Walk back from the call that ends last, each time to
+   the step that finished last before it.
+3. **Its parts**, each ÷ the task time: prefill (model calls up to the first
+   token), decode (after it), tools, hand-offs between agents, and the
+   harness's start-up and wrap-up.
+
+Example on GPU A: the critical path is lead → teammate 2 → lead. Of its 10 s,
+prefill is 0.4 s (**4%**), decode 5.6 s (**56%**), `bash` 3 s (**30%**) and
+the spawn of teammate 2 1 s (**10%**). The GPU's share is **60%**.
+
+#### 4. Predicted task speedup, and its error
+
+Replay GPU A's trace with each call's prefill shortened by the prefill
+speedup and its decode by the decode speedup (metric 2). Tools, hand-offs,
+start-up and wrap-up keep their times, and who waits on whom stays the same;
+the critical path can move to another chain.
+
+- Predicted speedup = task time on GPU A ÷ task time in the replay.
+- Error = predicted speedup ÷ measured speedup (metric 1) − 1.
+
+Example: the replay takes 7 s, so the predicted speedup is **1.43×**, against
+1.39× measured: an error of **+2.9%**. The real GPU B lost 0.2 s the replay
+does not see, e.g. calls crowding together.
+
+#### 5. Task speedup with an infinitely fast GPU
+
+The same replay with every model call taking no time: task time on GPU A ÷
+the time left, which is tools, hand-offs, start-up and wrap-up on the new
+critical path. It needs only the run on GPU A.
+
+Example: 3 s of `bash` and 1 s of spawn are left: 10 s ÷ 4 s = **2.5×**.
 
 The replay assumes calls run no slower in it than they did in the trace;
-prefill time includes any time a call queued in the engine.
+prefill time includes any time a call queued in the engine. Exact definitions:
+[metrics.md §5](metrics.md#definitions).
 
 ### How to run it
 
@@ -96,6 +139,8 @@ prefill time includes any time a call queued in the engine.
      --other <GPU B job>/results.jsonl
    ```
 
+   It prints metrics 1, 2 and 4. `report` on GPU A's run prints metrics 3 and 5.
+
 - **If prediction and measurement agree**, the critical path explains the
   team's speedup, and the replay can stand in for GPUs you do not have.
 - **If they do not**, something the replay leaves out matters: calls crowding
@@ -105,8 +150,7 @@ Compare over many tasks: each run takes its own path through a task, so single
 tasks differ by chance. Before GPU B is available, predict from GPU A alone,
 with B's speed-ups from the spec sheet: e.g. `--prefill-factor 1
 --decode-factor 1.43` for H100 → H200 (HBM bandwidth 3.35 → 4.8 TB/s, the same
-compute). `report` on GPU A's run also gives the speedup with a GPU 2× and
-infinitely faster.
+compute).
 
 ### Potential conclusions
 

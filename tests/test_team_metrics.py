@@ -379,3 +379,20 @@ def test_validate_against_a_run_on_a_gpu_twice_as_fast(tmp_path):
                          "--other", str(tmp_path / "b" / "results.jsonl")]) == 0
     out = _json.loads((tmp_path / "b" / "faster_gpu_validation.json").read_text())
     assert out["speedup_measured"] == out["speedup_predicted"]
+
+
+def test_validate_reports_the_error_of_the_documented_example():
+    """docs/multi_agent.md, new question: GPU B runs every call twice as fast but finishes
+    in 7.2 s, 0.2 s later than the replay: predicted 1.43x, measured 1.39x, error +2.9%."""
+    from agent_cap.metrics.critical_path import validate
+    a = _team_row([("lead", 0, 1, ["spawn_teammate", "wait_agent"]),
+                   ("teammate-1", 1, 3, ["bash"]), ("teammate-2", 2, 4, ["bash"]),
+                   ("teammate-1", 6, 8, []), ("teammate-2", 7, 9, []),
+                   ("lead", 9, 10, [])], 10)
+    b = _team_row([("lead", 0, 0.5, ["spawn_teammate", "wait_agent"]),
+                   ("teammate-1", 0.5, 1.5, ["bash"]), ("teammate-2", 1.5, 2.5, ["bash"]),
+                   ("teammate-1", 4.5, 5.5, []), ("teammate-2", 5.5, 6.5, []),
+                   ("lead", 6.5, 7.0, [])], 7.2, ttft=0.05)
+    v = validate([a], [b])
+    assert v["speedup_predicted"] == 1.429 and v["speedup_measured"] == 1.389
+    assert v["error"] == pytest.approx(0.029, abs=0.001)
