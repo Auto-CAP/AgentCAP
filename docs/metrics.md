@@ -85,14 +85,15 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-The question these metrics answer, *if the GPU were twice as fast, how much
-faster would a coding team finish?*, is in [multi_agent.md](multi_agent.md),
-with its worked example; the code is `agent_cap/metrics/critical_path.py`. This
-section gives the exact definitions, the other multi-agent metrics `report`
-prints, the per-agent view (`python -m agent_cap.metrics subagents`) and an
-optional concurrency sweep. The code is in `agent_cap/metrics`.
+What these metrics are for is in [multi_agent.md](multi_agent.md): part 1,
+*if the GPU were twice as fast, how much faster would a coding team finish?*
+(`agent_cap/metrics/critical_path.py`), and part 2, how the team uses GPU
+memory and compute (active vs alive agents, memory idle waiting on other
+agents, overlap, coordination share). This section gives the exact
+definitions, the per-agent view (`python -m agent_cap.metrics subagents`) and
+an optional concurrency sweep. The code is in `agent_cap/metrics`.
 
-### Worked example: the other multi-agent metrics
+### Worked example: part 2's metrics
 
 Made-up numbers, small enough to check by hand; `report` gives the same
 results. One task, 10 s; the lead spawns two teammates and waits for them
