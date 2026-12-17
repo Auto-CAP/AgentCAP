@@ -547,7 +547,7 @@ REPORT = [
     ("accuracy", "accuracy", "pct"),
     ("New question: faster GPU (docs/multi_agent.md)", None, ""),
     ("task speedup if the GPU were 2x faster", "faster_gpu.speedup_gpu_2x", "x"),
-    ("   at most, with an infinitely fast GPU", "faster_gpu.speedup_gpu_inf", "x"),
+    ("   ceiling: no GPU can make the task faster", "faster_gpu.speedup_gpu_inf", "x"),
     ("   task speedup, prefill 2x faster", "faster_gpu.speedup_prefill_2x", "x"),
     ("   task speedup, decode 2x faster", "faster_gpu.speedup_decode_2x", "x"),
     ("GPU share of the critical path", "faster_gpu.gpu_share", "pct"),

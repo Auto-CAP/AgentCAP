@@ -54,9 +54,8 @@ faster than 4 s, **2.5×**.
 |---|---|---|
 | 1 | Measured task speedup | The answer: how much faster the team finishes on GPU B |
 | 2 | Call speedup, for prefill and for decode | How much faster GPU B itself runs this team's model calls |
-| 3 | GPU share of the critical path | Why: how much of the task's time a GPU can shorten at all |
+| 3 | GPU share of the critical path | Why: how much of the task's time a GPU can shorten at all, and so the most any faster GPU can give |
 | 4 | Predicted task speedup, and its error | Whether the critical path explains the speedup; if it does, GPUs you do not have can be predicted |
-| 5 | Task speedup with an infinitely fast GPU | The most any GPU can give |
 
 ### How each metric is computed
 
@@ -102,6 +101,11 @@ Example on GPU A: the critical path is lead → teammate 2 → lead. Of its 10 s
 prefill is 0.4 s (**4%**), decode 5.6 s (**56%**), `bash` 3 s (**30%**) and
 the spawn of teammate 2 1 s (**10%**). The GPU's share is **60%**.
 
+The rest is a ceiling: even if model calls took no time, the 4 s of `bash`
+and spawn would remain, so no GPU can make this task more than 10 s ÷ 4 s =
+**2.5×** faster. (`report` works the ceiling out with the replay of metric 4,
+since without model calls another chain can become the critical path.)
+
 #### 4. Predicted task speedup, and its error
 
 Replay GPU A's trace with each call's prefill shortened by the prefill
@@ -115,14 +119,6 @@ the critical path can move to another chain.
 Example: the replay takes 7 s, so the predicted speedup is **1.43×**, against
 1.39× measured: an error of **+2.9%**. The real GPU B lost 0.2 s the replay
 does not see, e.g. calls crowding together.
-
-#### 5. Task speedup with an infinitely fast GPU
-
-The same replay with every model call taking no time: task time on GPU A ÷
-the time left, which is tools, hand-offs, start-up and wrap-up on the new
-critical path. It needs only the run on GPU A.
-
-Example: 3 s of `bash` and 1 s of spawn are left: 10 s ÷ 4 s = **2.5×**.
 
 The replay assumes calls run no slower in it than they did in the trace;
 prefill time includes any time a call queued in the engine. Exact definitions:
@@ -139,7 +135,7 @@ prefill time includes any time a call queued in the engine. Exact definitions:
      --other <GPU B job>/results.jsonl
    ```
 
-   It prints metrics 1, 2 and 4. `report` on GPU A's run prints metrics 3 and 5.
+   It prints metrics 1, 2 and 4. `report` on GPU A's run prints metric 3 and the ceiling.
 
 - **If prediction and measurement agree**, the critical path explains the
   team's speedup, and the replay can stand in for GPUs you do not have.
