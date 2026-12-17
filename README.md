@@ -172,14 +172,14 @@ one; scan trajectories before reporting NL2Repo results
 
 ### 9. Multi-agent metrics
 
-Run tasks with a team (a DSH lead with teammates), then see how the team
-uses the serving machine's GPUs:
+Run tasks with a team (a DSH lead with teammates), then ask: if the GPU were
+twice as fast, how much faster would the team finish?
 
 ```bash
 python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl --gpus 1
 ```
 
-What we want to show and the four metrics: [docs/multi_agent.md](docs/multi_agent.md).
+The question, its metrics and an example: [docs/multi_agent.md](docs/multi_agent.md).
 Kernel-level profiling (`python -m agent_cap.profiling`) is deferred; see
 [docs/profiling.md](docs/profiling.md).
 
@@ -330,7 +330,7 @@ python -m agent_cap.agents --mock --strategy plan-execute --task "compute 1+1"
 | [docs/agents/extending.md](docs/agents/extending.md) | Recipes for custom strategies, protocols, tools, evaluators |
 | [docs/profiling.md](docs/profiling.md) | Kernel-level profiling (deferred): GPU kernels per task, role, request, prefill/decode |
 | [docs/metrics.md](docs/metrics.md) | Complete reference table of benchmark, TEAS, and GPU kernel profiling metrics |
-| [docs/multi_agent.md](docs/multi_agent.md) | Multi-agent coding on one serving machine: what to show and the four metrics |
+| [docs/multi_agent.md](docs/multi_agent.md) | Multi-agent coding on one serving machine: if the GPU were twice as fast, how much faster would a team finish |
 | [docs/harbor.md](docs/harbor.md) | Any harness on Harbor (CAPAgent, DeepSeek Harness, Codex, Claude Code, ...): one set of flags, metering proxy, IMO-AnswerBench and NL2Repo, TEAS export |
 
 ## Citation

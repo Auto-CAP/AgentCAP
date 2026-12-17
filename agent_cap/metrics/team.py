@@ -1,5 +1,9 @@
 """Multi-agent metrics: what a coding team does to the machine serving the model.
 
+The report opens with the question in docs/multi_agent.md, *if the GPU were
+twice as fast, how much faster would the team finish?* (critical path and
+replay: ``agent_cap.metrics.critical_path``). The metrics below it follow.
+
 One model, served on one machine. Run the same tasks with a single agent and
 with a multi-agent harness (subagents, a lead with teammates, plan-execute).
 The claim (docs/metrics.md section 5): the multi-agent harness costs the machine
@@ -332,6 +336,11 @@ def task_metrics(row: Mapping[str, Any]) -> Dict[str, Any]:
 # One job
 # --------------------------------------------------------------------------- #
 
+def _faster_gpu(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    from agent_cap.metrics.critical_path import faster_gpu  # imports this module
+    return faster_gpu(rows)
+
+
 def job_metrics(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -416,6 +425,7 @@ def job_metrics(
         "io_ratio": _ratio(all_in, all_out, 1),
         "cache_reuse": cache_reuse(rows),
         "multi_agent": multi_agent(rows),
+        "faster_gpu": _faster_gpu(rows),
         "agent_time_s_per_task": _ratio(sum(b - a for a, b in agent_spans) / 1000.0, len(agent_spans), 1)
         if agent_spans else None,
         "parallelism": _ratio(sum_ms, union_ms, 2),
@@ -528,19 +538,31 @@ def _fmt(v: Any, kind: str = "") -> str:
         return f"{v:.1%}"
     if kind == "int":
         return f"{v:,.0f}"
+    if kind == "x":
+        return f"{v:.2f}x"
     return f"{v:g}" if isinstance(v, (int, float)) else str(v)
 
 
 REPORT = [
     ("accuracy", "accuracy", "pct"),
-    ("Multi-agent metrics (docs/multi_agent.md)", None, ""),
-    ("1. active agents (in a model call), mean", "multi_agent.agents_in_calls", ""),
+    ("Faster GPU (docs/multi_agent.md)", None, ""),
+    ("task speedup if the GPU were 2x faster", "faster_gpu.speedup_gpu_2x", "x"),
+    ("   at most, with an infinitely fast GPU", "faster_gpu.speedup_gpu_inf", "x"),
+    ("GPU share of the critical path", "faster_gpu.gpu_share", "pct"),
+    ("   prefill (compute)", "faster_gpu.prefill_share", "pct"),
+    ("   decode (HBM bandwidth)", "faster_gpu.decode_share", "pct"),
+    ("   tools", "faster_gpu.tools_share", "pct"),
+    ("   hand-offs between agents", "faster_gpu.handoff_share", "pct"),
+    ("   start-up, wrap-up, other", "faster_gpu.other_share", "pct"),
+    ("   task speedup, prefill 2x faster", "faster_gpu.speedup_prefill_2x", "x"),
+    ("   task speedup, decode 2x faster", "faster_gpu.speedup_decode_2x", "x"),
+    ("Multi-agent details", None, ""),
+    ("   active agents (in a model call), mean", "multi_agent.agents_in_calls", ""),
     ("   alive agents (context kept), mean", "multi_agent.agents_alive", ""),
-    ("2. memory idle while waiting on other agents", "kv_waiting_agents_share", "pct"),
-    ("3. overlap (2+ agents calling at once)", "multi_agent.overlap_share", "pct"),
-    ("4. coordination share of GPU work", "multi_agent.coordination_work_share", "pct"),
+    ("   memory idle waiting on other agents", "kv_waiting_agents_share", "pct"),
+    ("   overlap (2+ agents calling at once)", "multi_agent.overlap_share", "pct"),
+    ("   coordination share of GPU work", "multi_agent.coordination_work_share", "pct"),
     ("   context still cached after a wait", "cache_reuse.resume_hit", "pct"),
-    ("Details", None, ""),
     ("   agents per task", "multi_agent.agents_per_task", ""),
     ("   KV memory-time per task (token-s)", "kv_token_s_per_task", "int"),
     ("   of which waiting on tools", "kv_waiting_tools_share", "pct"),

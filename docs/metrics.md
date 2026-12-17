@@ -85,12 +85,14 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-What these metrics are for, and the four that matter, are in
-[multi_agent.md](multi_agent.md). This section gives the exact definitions. It
-also covers the per-agent view (`python -m agent_cap.metrics subagents`) and an
+The question these metrics answer, *if the GPU were twice as fast, how much
+faster would a coding team finish?*, is in [multi_agent.md](multi_agent.md),
+with its worked example; the code is `agent_cap/metrics/critical_path.py`. This
+section gives the exact definitions, the other multi-agent metrics `report`
+prints, the per-agent view (`python -m agent_cap.metrics subagents`) and an
 optional concurrency sweep. The code is in `agent_cap/metrics`.
 
-### Worked example
+### Worked example: the other multi-agent metrics
 
 Made-up numbers, small enough to check by hand; `report` gives the same
 results. One task, 10 s; the lead spawns two teammates and waits for them
@@ -259,6 +261,9 @@ Either outcome is worth reporting.
 
 | Metric | Unit | Definition | Source |
 |---|---|---|---|
+| Critical path | s | The chain of steps that decides when a task ends. An agent's call follows its own previous call after that call's tools; after a call that handed work to other agents (a coordination tool, or no tool), it follows the last call of each other agent that ended during the wait; a teammate's first call follows the other agent's call that ended last before it. Walking back from the call that ends last, each step goes to the predecessor that finished last | `results.jsonl` |
+| GPU share of the critical path | ratio | Model-call time on the critical path ÷ task time (Harbor's agent execution), summed over tasks; split into prefill (start to first token, including queueing in the engine) and decode (first token to end). Calls without a first-token time count as decode. The rest is tools, hand-offs between agents, and start-up and wrap-up | `results.jsonl` |
+| Task speedup with a faster GPU | ratio | Task time ÷ task time in a replay where each call's prefill and decode are k times shorter and tools, hand-offs, start-up and wrap-up are unchanged, keeping who waits on whom (the critical path may change). Reported for the whole call 2× and infinitely faster, and for prefill only or decode only 2× faster; sums over tasks. Assumes calls run no slower in the replay than in the trace | `results.jsonl` |
 | Request duty (GAR) | ratio | Share of a task's duration with at least one of its model requests in flight (`requests_s / e2e_latency_s`, summed over tasks). An upper bound on how busy the GPU is for the task | `results.jsonl` |
 | Engine busy fraction | ratio | Share of engine samples with at least one request running | `engine_metrics.jsonl` |
 | MFU | ratio | Achieved FLOPs per GPU per second (`vllm:estimated_flops_per_gpu`) divided by the GPU's peak (`--peak-tflops`) | `engine_metrics.jsonl` |

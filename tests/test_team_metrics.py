@@ -140,7 +140,8 @@ def test_report_cli(tmp_path, capsys):
     out = json.loads((tmp_path / "team" / "team_metrics.json").read_text())
     assert out["job"]["inputs"]["gpu_time_s"] == 10.0 and out["vs_baseline"]["accuracy_delta"] == 0.5
     text = capsys.readouterr().out
-    assert "Multi-agent metrics" in text and "2. memory idle while waiting on other agents" in text
+    assert "Faster GPU" in text and "task speedup if the GPU were 2x faster" in text
+    assert "memory idle waiting on other agents" in text
     assert "this job vs baseline: accuracy +50.0 pp" in text
 
 
@@ -290,3 +291,59 @@ def test_compare_reports_speedup_per_memory():
     assert c["speedup"] == round(8.0 / 5.0, 3)
     assert c["kv_memory_ratio"] == round(team["kv_token_s_per_task"] / base["kv_token_s_per_task"], 3)
     assert c["speedup_per_memory"] == round(c["speedup"] / c["kv_memory_ratio"], 3)
+
+
+# --------------------------------------------------------------------------- #
+# Critical path: would a faster GPU make the team finish sooner?
+# --------------------------------------------------------------------------- #
+
+def _team_row(calls, end_s):
+    t0 = 1_795_000_000_000.0
+    return {"task_id": "t", "eval_passed": True, "e2e_latency_s": end_s,
+            "agentcard": {"agent_execution": {"started_ms": t0, "finished_ms": t0 + end_s * 1000}},
+            "turn_stats": [{"role": role, "start_ms": t0 + a * 1000, "latency_s": b - a, "ttft_s": 0.1,
+                            "input_tokens": 100, "cached_tokens": 0, "output_tokens": 10, "tool_names": tools}
+                           for role, a, b, tools in calls]}
+
+
+def test_critical_path_of_the_worked_example():
+    """docs/multi_agent.md: lead -> teammate 2 -> lead; teammate 1 has 1 s of slack."""
+    from agent_cap.metrics.critical_path import critical_path, faster_gpu
+    row = _team_row([("lead", 0, 1, ["spawn_teammate", "wait_agent"]),
+                     ("teammate-1", 1, 3, ["bash"]), ("teammate-2", 2, 4, ["bash"]),
+                     ("teammate-1", 6, 8, []), ("teammate-2", 7, 9, []),
+                     ("lead", 9, 10, [])], 10)
+    cp = critical_path(row)
+    assert cp["calls_on_path"] == ["lead", "teammate-2", "teammate-2", "lead"]
+    assert (cp["prefill_s"] + cp["decode_s"], cp["tools_s"], cp["handoff_s"], cp["other_s"]) == \
+        pytest.approx((6.0, 3.0, 1.0, 0.0))
+    fg = faster_gpu([row])
+    assert fg["gpu_share"] == 0.6
+    assert fg["speedup_gpu_2x"] == round(10 / 7, 2)
+    assert fg["speedup_gpu_inf"] == 2.5
+
+
+def test_faster_gpu_moves_the_critical_path():
+    """Teammate 2 computes for 8 s, teammate 1 runs a 6 s tool: with a fast enough GPU,
+    teammate 1's tool decides when the task ends, not the GPU."""
+    from agent_cap.metrics.critical_path import critical_path, replay
+    row = _team_row([("lead", 0, 1, ["spawn_teammate", "wait_agent"]),
+                     ("teammate-1", 1, 2, ["bash"]), ("teammate-2", 1, 5, ["bash"]),
+                     ("teammate-2", 6, 10, []), ("teammate-1", 8, 9, []),
+                     ("lead", 10, 11, [])], 11)
+    cp = critical_path(row)
+    assert cp["calls_on_path"] == ["lead", "teammate-2", "teammate-2", "lead"]
+    assert cp["prefill_s"] + cp["decode_s"] == pytest.approx(10.0)
+    # the critical path alone would promise 11x; the replay finds teammate 1's 6 s tool
+    assert replay(row, float("inf"), float("inf")) == pytest.approx(6.0)
+    assert replay(row, 1.0, 1.0) == pytest.approx(11.0)
+
+
+def test_critical_path_of_a_single_agent_is_all_of_its_steps():
+    from agent_cap.metrics.critical_path import critical_path, replay
+    row = _team_row([("agent", 1, 2, ["bash"]), ("agent", 4, 6, ["bash"]), ("agent", 7, 8, [])], 9)
+    cp = critical_path(row)
+    assert cp["prefill_s"] + cp["decode_s"] == pytest.approx(4.0)
+    assert cp["tools_s"] == pytest.approx(3.0)
+    assert cp["other_s"] == pytest.approx(2.0)  # 1 s start-up, 1 s wrap-up
+    assert replay(row, 2.0, 2.0) == pytest.approx(7.0)
