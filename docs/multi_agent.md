@@ -21,8 +21,9 @@ which part of it pays: compute (prefill) or HBM bandwidth (decode).
 ### Why it is new
 
 - For a single coding agent, tools and containers take 55–60% of task time, not the GPU [1]; tool time sits directly on its critical path [2].
-- Serving systems give priority to agents on the critical path [3] [4], and a multi-agent serving benchmark shows that faster serving does not always make tasks finish sooner [5].
-- We have not found a measurement of how much faster a real multi-agent coding team finishes on a faster GPU, or a prediction of it from one GPU's trace. The closest work is [5].
+- Serving systems give priority to agents on the critical path [3] [4].
+- The closest work, MAServeBench [5], replays multi-agent traces with the work held fixed and finds the critical path the way we do, from each step's latest-finishing predecessor. It compares accelerators only operator by operator; each of its end-to-end runs uses one accelerator, where a larger KV cache or a higher request limit raises throughput without making tasks meet their deadlines. It does not run the same tasks on two GPUs, predict one from the other, or measure serving on coding tasks.
+- What is new here: how much faster a real multi-agent coding team finishes on a faster GPU, whether one GPU's trace predicts it (checked on the second GPU), and how the speedup splits into prefill (compute), decode (HBM bandwidth) and tools.
 
 ### Why a team is different
 
