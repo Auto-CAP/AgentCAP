@@ -172,9 +172,9 @@ one; scan trajectories before reporting NL2Repo results
 
 ### 9. Multi-agent metrics
 
-Run tasks with a team (a DSH lead with teammates), then ask: if the GPU were
-twice as fast, how much faster would the team finish? And how does the team
-use the GPU's memory and compute?
+Run tasks with a team (a DSH lead with teammates), then ask: how much faster
+does the team finish on a faster GPU? And how does it use the GPU's memory and
+compute?
 
 ```bash
 python -m agent_cap.metrics report --results results/harbor/<team job>/results.jsonl --gpus 1

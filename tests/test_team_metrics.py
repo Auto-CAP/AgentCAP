@@ -140,7 +140,8 @@ def test_report_cli(tmp_path, capsys):
     out = json.loads((tmp_path / "team" / "team_metrics.json").read_text())
     assert out["job"]["inputs"]["gpu_time_s"] == 10.0 and out["vs_baseline"]["accuracy_delta"] == 0.5
     text = capsys.readouterr().out
-    assert "Multi-agent metrics" in text and "5. task speedup if the GPU were 2x faster" in text
+    assert "New question: faster GPU" in text and "task speedup if the GPU were 2x faster" in text
+    assert "Multi-agent metrics" in text
     assert "2. memory idle waiting on other agents" in text
     assert "this job vs baseline: accuracy +50.0 pp" in text
 

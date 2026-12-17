@@ -85,12 +85,13 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 
 ## 5. Multi-Agent Metrics
 
-What these metrics are for is in [multi_agent.md](multi_agent.md): active vs
-alive agents, memory idle waiting on other agents, overlap, coordination share,
-and the task speedup with a faster GPU (`agent_cap/metrics/critical_path.py`).
-This section gives the exact definitions, the per-agent view
-(`python -m agent_cap.metrics subagents`) and an optional concurrency sweep.
-The code is in `agent_cap/metrics`.
+What these metrics are for is in [multi_agent.md](multi_agent.md): its new
+question, how much faster a team finishes on a faster GPU (critical path,
+replay and the comparison of two GPUs, `agent_cap/metrics/critical_path.py`),
+and four multi-agent metrics (active vs alive agents, memory idle waiting on
+other agents, overlap, coordination share). This section gives the exact
+definitions, the per-agent view (`python -m agent_cap.metrics subagents`) and
+an optional concurrency sweep. The code is in `agent_cap/metrics`.
 
 ### Worked example: metrics 1–4
 

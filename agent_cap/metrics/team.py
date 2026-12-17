@@ -1,8 +1,8 @@
 """Multi-agent metrics: what a coding team does to the machine serving the model.
 
-The report opens with the five metrics of docs/multi_agent.md; the fifth, *if
-the GPU were twice as fast, how much faster would the team finish?*, comes from
-the critical path and its replay (``agent_cap.metrics.critical_path``).
+The report opens with docs/multi_agent.md: its new question, *how much faster
+does a team finish on a faster GPU?* (critical path and replay,
+``agent_cap.metrics.critical_path``), then its four multi-agent metrics.
 
 One model, served on one machine. Run the same tasks with a single agent and
 with a multi-agent harness (subagents, a lead with teammates, plan-execute).
@@ -545,22 +545,24 @@ def _fmt(v: Any, kind: str = "") -> str:
 
 REPORT = [
     ("accuracy", "accuracy", "pct"),
+    ("New question: faster GPU (docs/multi_agent.md)", None, ""),
+    ("task speedup if the GPU were 2x faster", "faster_gpu.speedup_gpu_2x", "x"),
+    ("   at most, with an infinitely fast GPU", "faster_gpu.speedup_gpu_inf", "x"),
+    ("   task speedup, prefill 2x faster", "faster_gpu.speedup_prefill_2x", "x"),
+    ("   task speedup, decode 2x faster", "faster_gpu.speedup_decode_2x", "x"),
+    ("GPU share of the critical path", "faster_gpu.gpu_share", "pct"),
+    ("   prefill (compute)", "faster_gpu.prefill_share", "pct"),
+    ("   decode (HBM bandwidth)", "faster_gpu.decode_share", "pct"),
+    ("   tools", "faster_gpu.tools_share", "pct"),
+    ("   hand-offs between agents", "faster_gpu.handoff_share", "pct"),
+    ("   start-up, wrap-up, other", "faster_gpu.other_share", "pct"),
+    ("   (against a run on another GPU: python -m agent_cap.metrics validate)", None, ""),
     ("Multi-agent metrics (docs/multi_agent.md)", None, ""),
     ("1. active agents (in a model call), mean", "multi_agent.agents_in_calls", ""),
     ("   alive agents (context kept), mean", "multi_agent.agents_alive", ""),
     ("2. memory idle waiting on other agents", "kv_waiting_agents_share", "pct"),
     ("3. overlap (2+ agents calling at once)", "multi_agent.overlap_share", "pct"),
     ("4. coordination share of GPU work", "multi_agent.coordination_work_share", "pct"),
-    ("5. task speedup if the GPU were 2x faster", "faster_gpu.speedup_gpu_2x", "x"),
-    ("   at most, with an infinitely fast GPU", "faster_gpu.speedup_gpu_inf", "x"),
-    ("   GPU share of the critical path", "faster_gpu.gpu_share", "pct"),
-    ("     prefill (compute)", "faster_gpu.prefill_share", "pct"),
-    ("     decode (HBM bandwidth)", "faster_gpu.decode_share", "pct"),
-    ("     tools", "faster_gpu.tools_share", "pct"),
-    ("     hand-offs between agents", "faster_gpu.handoff_share", "pct"),
-    ("     start-up, wrap-up, other", "faster_gpu.other_share", "pct"),
-    ("   task speedup, prefill 2x faster", "faster_gpu.speedup_prefill_2x", "x"),
-    ("   task speedup, decode 2x faster", "faster_gpu.speedup_decode_2x", "x"),
     ("   context still cached after a wait", "cache_reuse.resume_hit", "pct"),
     ("Details", None, ""),
     ("   agents per task", "multi_agent.agents_per_task", ""),

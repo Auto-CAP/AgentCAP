@@ -3,50 +3,151 @@
 One model on one machine (vLLM, e.g. Qwen3.8-27B-FP8 on 2×H100), running a
 DSH coding team on NL2Repo.
 
-## Prior work
-
-- Agents waiting on tools leave their KV cache idle in GPU memory [1].
-- Keeping that cache can cut goodput by 41%; dropping it makes resuming ~10× slower [2].
-- Caches are often dropped just before reuse [3]; recomputing them takes 37–40% of forward time [4].
-- Sibling agent requests rarely run at the same time [5].
-- Multi-agent systems add overhead on tool-heavy tasks [6] [7].
-- For a single coding agent, tools and containers take 55–60% of task time, not the GPU [8]; tool time sits directly on an agent's critical path [9].
-- Serving systems give priority to agents on the critical path [1] [10], and faster serving does not always make tasks finish sooner [11].
-
 ## What we found
 
 - Each teammate has its own context: a lead with N teammates holds up to N + 1.
 - The lead calls `spawn_teammate`, then waits in `wait_agent` with its context still cached.
 - Teammates alternate model calls with `bash`.
 
-## Example
+## New question: how much faster does a team finish on a faster GPU?
 
-A made-up task, used for every metric below: the lead spawns two teammates and
-waits for them.
+**Run the same tasks on two GPUs, e.g. H100 and H200. How much faster does a
+multi-agent coding team finish on the faster one, and can the trace from one
+GPU predict it?**
 
-![Contexts held and agents computing, second by second](figures/multi_agent_agents.png)
+The answer tells whether a faster GPU is worth it for multi-agent coding, and
+which part of it pays: compute (prefill) or HBM bandwidth (decode).
 
-*What each agent does, and how many contexts sit in GPU memory (alive) while
-how many compute (active). Shaded: two calls at once.*
+### Why it is new
+
+- For a single coding agent, tools and containers take 55–60% of task time, not the GPU [1]; tool time sits directly on its critical path [2].
+- Serving systems give priority to agents on the critical path [3] [4], and a multi-agent serving benchmark shows that faster serving does not always make tasks finish sooner [5].
+- We have not found a measurement of how much faster a real multi-agent coding team finishes on a faster GPU, or a prediction of it from one GPU's trace. The closest work is [5].
+
+### Why a team is different
+
+A single agent is one chain of steps: every model call delays the end of the
+task. In a team, agents run in parallel, and only one chain decides when the
+task ends: the **critical path**.
+
+- A faster GPU only helps the model calls on the critical path. Calls off it
+  finish earlier, but the task does not end sooner.
+- Once the GPU is faster, another chain, one with more tool time, can become
+  the critical path.
+
+### Example
 
 ![Critical path of a lead and two teammates](figures/multi_agent_example.png)
 
-*The chain of steps that decides when the task ends, and what is left of it
-with a faster GPU.*
+*Made-up example: the lead spawns two teammates and waits for them.*
 
-## Questions and metrics
+The critical path runs lead → teammate 2 → lead and takes 10 s: 6 s of model
+calls (60%), 3 s of `bash`, 1 s to spawn teammate 2. Teammate 1 is not on it:
+it reports 1 s before the lead needs it. On a GPU twice as fast, the calls
+take 3 s and the rest still 4 s: 7 s, **1.43× faster**. No GPU can make it
+faster than 4 s, **2.5×**.
+
+### Metrics
+
+| Metric | What it tells |
+|---|---|
+| Task speedup on GPU B over GPU A, measured | The answer |
+| Call speedup on GPU B, for prefill and for decode | How much faster the GPU itself runs these calls |
+| Task speedup predicted from GPU A's trace, and its error | Whether the critical path explains the speedup; if it does, GPUs you do not have can be predicted |
+| GPU share of the critical path, as prefill and decode | Why: how much of a task's time any GPU can shorten |
+| Task speedup with an infinitely fast GPU | The most any GPU can give |
+
+### How it is computed
+
+From the model calls each run made, recorded in `results.jsonl`: which agent
+made each call, when it started, produced its first token and ended, how many
+tokens it read and wrote, and which tools it called.
+
+1. **Measured speedup.** Task time on GPU A ÷ task time on GPU B, over the
+   tasks both runs did.
+2. **Call speedup.** Prefill seconds per prompt token, and decode seconds per
+   output token, on GPU A ÷ on GPU B.
+3. **Who waits on whom.** An agent's call follows its own previous call, after
+   the tools that call ran. When the previous call handed work to others
+   (`wait_agent`, `spawn_teammate`, ...), it follows the last call of each
+   teammate that ended during the wait. A teammate's first call follows the
+   call that spawned it.
+4. **The critical path.** Walk back from the call that ends last, each time to
+   the step that finished last before it. Its parts are model calls (prefill
+   up to the first token, decode after it), tools, hand-offs between agents,
+   and the harness's start-up and wrap-up.
+5. **Predicted speedup.** Replay GPU A's tasks with each call's prefill and
+   decode shortened by the call speedup, and everything else unchanged,
+   keeping who waits on whom. The critical path can move to another chain.
+   Predicted speedup = task time on GPU A ÷ task time in the replay.
+
+The replay assumes calls run no slower in it than they did in the trace;
+prefill time includes any time a call queued in the engine.
+
+### How to run it
+
+1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks,
+   same model and settings.
+2. Compare the two runs:
+
+   ```bash
+   python -m agent_cap.metrics validate --results <GPU A job>/results.jsonl \
+     --other <GPU B job>/results.jsonl
+   ```
+
+- **If prediction and measurement agree**, the critical path explains the
+  team's speedup, and the replay can stand in for GPUs you do not have.
+- **If they do not**, something the replay leaves out matters: calls crowding
+  together on the faster GPU, or the team taking other paths.
+
+Compare over many tasks: each run takes its own path through a task, so single
+tasks differ by chance. Before GPU B is available, predict from GPU A alone,
+with B's speed-ups from the spec sheet: e.g. `--prefill-factor 1
+--decode-factor 1.43` for H100 → H200 (HBM bandwidth 3.35 → 4.8 TB/s, the same
+compute). `report` on GPU A's run also gives the speedup with a GPU 2× and
+infinitely faster.
+
+### Potential conclusions
+
+1. **Either** a faster GPU barely speeds a team up, because tools and
+   hand-offs make up most of its critical path, so faster sandboxes and fewer
+   hand-offs matter more; **or** it speeds the team up almost in proportion.
+2. **Either** the speedup comes through decode, so HBM bandwidth is the upgrade
+   that pays; **or** through prefill, so compute is.
+3. **Either** one GPU's trace predicts another GPU's result, so a team's
+   speedup can be estimated without the hardware; **or** it does not, and the
+   team must be run on each GPU.
+
+## Multi-agent metrics
+
+Four metrics that prior work has studied for agents in general. Here they
+describe how a coding team uses one machine's GPU memory and compute.
+
+### Prior work
+
+- Agents waiting on tools leave their KV cache idle in GPU memory [3].
+- Keeping that cache can cut goodput by 41%; dropping it makes resuming ~10× slower [6].
+- Caches are often dropped just before reuse [7]; recomputing them takes 37–40% of forward time [8].
+- Sibling agent requests rarely run at the same time [9].
+- Multi-agent systems add overhead on tool-heavy tasks [10] [11].
+
+### Questions and metrics
+
+![Contexts held and agents computing, second by second](figures/multi_agent_agents.png)
+
+*The same made-up task: what each agent does, and how many contexts sit in GPU
+memory (alive) while how many compute (active). Shaded: two calls at once.*
 
 | # | Question | Metric | Ref. |
 |---|---|---|---|
-| 1 | Do many contexts sit in memory while few compute? | Active vs alive agents | [1] |
-| 2 | Is that memory held while agents wait on each other? | Memory idle waiting on other agents | [1] [2] |
-| 3 | Do agents call the model together, so the GPU can batch them? | Overlap | [5] |
-| 4 | How much compute goes to coordination? | Coordination share | [6] [7] |
-| 5 | If the GPU were twice as fast, how much faster would the team finish? | Task speedup with a 2× faster GPU | [8] [9] [11] |
+| 1 | Do many contexts sit in memory while few compute? | Active vs alive agents | [3] |
+| 2 | Is that memory held while agents wait on each other? | Memory idle waiting on other agents | [3] [6] |
+| 3 | Do agents call the model together, so the GPU can batch them? | Overlap | [9] |
+| 4 | How much compute goes to coordination? | Coordination share | [10] [11] |
 
-## What the answers are for
+### What the answers are for
 
-### 1. How many teams one machine can run
+#### 1. How many teams one machine can run
 
 Every alive agent needs its context in the KV cache, whether it computes or
 not. For example, if vLLM's KV cache holds 500k tokens and each context is 64k
@@ -58,17 +159,17 @@ the GPU only ever computes for one agent at a time.
   fewer teammates); a faster GPU would not help.
 - If alive is close to active, the memory is in use, and compute is the limit.
 
-### 2. Whether to offload a waiting lead's KV cache
+#### 2. Whether to offload a waiting lead's KV cache
 
 Once the lead calls `wait_agent`, it will not call the model until a teammate
 reports back, but its context still occupies GPU memory.
 
 - If the share is large, move the lead's KV cache to CPU memory when it calls
   `wait_agent`, and copy it back when a teammate reports. That frees GPU memory
-  for other agents, and the lead does not recompute its context [1] [3].
+  for other agents, and the lead does not recompute its context [3] [7].
 - If the share is small, this is not worth building.
 
-### 3. Whether more teammates make better use of the GPU
+#### 3. Whether more teammates make better use of the GPU
 
 In each decode step the GPU reads the model weights once, for all running
 requests together, so two requests in one step take about as long as one.
@@ -79,7 +180,7 @@ This is batching.
 - If overlap is low, each step serves one agent: more teammates only add
   contexts to memory. To fill the GPU, run more tasks at once instead.
 
-### 4. How much the team's coordination costs
+#### 4. How much the team's coordination costs
 
 Spawning teammates, waiting, reading their reports and merging are model calls
 too: the GPU processes their prompts and generates their output, but they write
@@ -89,26 +190,12 @@ no code.
   use fewer teammates.
 - If the share is small, coordination costs the GPU little.
 
-### 5. Whether a faster GPU is worth it
+### How each metric is computed
 
-A single agent is one chain of steps: every model call delays the end of the
-task. In a team, agents run in parallel, and only one chain decides when the
-task ends: the **critical path**. A faster GPU only helps the model calls on
-it; calls off it finish earlier, but the task does not end sooner.
+All four come from the same model calls in `results.jsonl`, from one run. The
+examples use the figure above.
 
-- If the speedup is small, tools and hand-offs decide: faster sandboxes and
-  fewer hand-offs matter more than a faster GPU.
-- If it is large, a faster GPU pays. The prefill and decode shares tell which
-  part: more compute, or more HBM bandwidth (e.g. H100 → H200).
-
-## How each metric is computed
-
-All five come from the model calls recorded in `results.jsonl`: which agent
-made each call, when it started, produced its first token and ended, how many
-tokens it read and wrote, and which tools it called. No single-agent run is
-needed. The examples use the figures above.
-
-### 1. Active vs alive agents
+#### 1. Active vs alive agents
 
 Second by second, count two things:
 
@@ -125,7 +212,7 @@ Then average each count over the task:
 
 On average, 2.4 contexts sit in GPU memory, but only 1 agent uses the GPU.
 
-### 2. Memory idle while waiting on other agents
+#### 2. Memory idle while waiting on other agents
 
 An agent's memory use is the size of its context in tokens times how long it
 is kept: 1,000 tokens kept for 8 s count as 8,000 token-seconds. After each
@@ -144,7 +231,7 @@ In the example:
 - the total is 42,500, and the lead waiting in `wait_agent` (1,000 tokens for
   8 s) is 8,000 of it: **19%**.
 
-### 3. Overlap
+#### 3. Overlap
 
 Of the time in which at least one agent calls the model, the share in which
 two or more do. Only then can the GPU batch them.
@@ -152,7 +239,7 @@ two or more do. Only then can the GPU batch them.
 From the table above: at least one agent is active in 8 of the 10 seconds, and
 two are in 2 of them (2–3 s and 7–8 s): 2 / 8 = **25%**.
 
-### 4. Coordination share
+#### 4. Coordination share
 
 The GPU's work in a call is the tokens it has to process: the prompt tokens
 not already cached, plus the output tokens. The metric is the share of that
@@ -162,65 +249,10 @@ merge its teammates.
 In the example, the lead's two calls process 1,000 + 500 = 1,500 tokens, and
 each teammate's two calls 2,000 + 1,000 = 3,000: 1,500 / 7,500 = **20%**.
 
-### 5. Task speedup with a faster GPU
-
-1. **Who waits on whom.** An agent's call follows its own previous call, after
-   the tools that call ran. When the previous call handed work to others
-   (`wait_agent`, `spawn_teammate`, ...), it follows the last call of each
-   teammate that ended during the wait. A teammate's first call follows the
-   call that spawned it.
-2. **The critical path.** Walk back from the call that ends last, each time to
-   the step that finished last before it. Its parts are model calls (prefill
-   up to the first token, decode after it), tools, hand-offs between agents,
-   and the harness's start-up and wrap-up.
-3. **The faster GPU.** Replay the task with every model call twice as short
-   and everything else unchanged, keeping who waits on whom. The critical path
-   can move to another chain. Speedup = the task's time ÷ its time in the
-   replay.
-
-In the example, the critical path runs lead → teammate 2 → lead and takes
-10 s: 6 s of model calls (60%), 3 s of `bash`, 1 s to spawn teammate 2.
-Teammate 1 is not on it: it reports 1 s before the lead needs it. With the GPU
-twice as fast, the calls take 3 s and the rest still 4 s: 7 s, **1.43×
-faster**.
-
-`report` also gives the speedup with an infinitely fast GPU (the most any GPU
-can give; 2.5× in the example), the GPU's share of the critical path as
-prefill and decode, and the speedup with only prefill or only decode twice as
-fast. The replay assumes calls run no slower in it than they did in the trace;
-prefill time includes any time a call queued in the engine.
-
-### Checking metric 5 on a second GPU
-
-The replay is an estimate. To check it, run the same tasks on a second GPU:
-
-1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks,
-   same model and settings.
-2. Compare:
-
-   ```bash
-   python -m agent_cap.metrics validate --results <GPU A job>/results.jsonl \
-     --other <GPU B job>/results.jsonl
-   ```
-
-   It measures how much faster each call's prefill and decode ran on B
-   (seconds per token), replays A's tasks with those speed-ups, and puts the
-   predicted task speedup next to the one B measured.
-
-- **If they agree**, the critical path explains the team's speedup, and the
-  replay can stand in for GPUs you do not have.
-- **If they do not**, something the replay leaves out matters: calls crowding
-  together on the faster GPU, or the team taking other paths.
-
-Compare over many tasks: each run takes its own path through a task, so single
-tasks differ by chance. Before GPU B is available, give its speed-ups from the
-spec sheet, e.g. `--prefill-factor 1 --decode-factor 1.43` for H100 → H200
-(HBM bandwidth 3.35 → 4.8 TB/s, the same compute).
-
 Exact definitions, including the edge cases:
 [metrics.md §5](metrics.md#definitions).
 
-## Potential conclusions
+### Potential conclusions
 
 1. **Either** a team keeps many contexts in GPU memory while only about one
    computes, **or** most of its contexts are computing.
@@ -230,13 +262,9 @@ Exact definitions, including the edge cases:
    memory but no batching, **or** they often do, so more teammates fill the GPU.
 4. **Either** a sizeable part of the compute goes to coordination, **or**
    nearly all of it goes to the task.
-5. **Either** the GPU is a small part of a team's critical path, and a faster
-   GPU barely speeds the team up, **or** it is most of it, and a faster GPU
-   speeds the team up almost in proportion; **either** through decode (HBM
-   bandwidth) **or** through prefill (compute).
 
 Overall, **either** a team on one machine is limited by memory: offload waiting
-agents' KV caches, and run more tasks rather than more teammates [1] [3].
+agents' KV caches, and run more tasks rather than more teammates [3] [7].
 **Or** it is limited by compute, and more teammates use the GPU better.
 
 ## How we measure
@@ -258,25 +286,26 @@ agents' KV caches, and run more tasks rather than more teammates [1] [3].
    python -m agent_cap.metrics report --results results/harbor/<job>/results.jsonl --gpus 2
    ```
 
-4. To check metric 5's prediction, run the same tasks on a second GPU and use
-   `python -m agent_cap.metrics validate` (see
-   [Checking metric 5 on a second GPU](#checking-metric-5-on-a-second-gpu)).
+4. For the new question, run the same tasks on a second GPU and compare the two
+   runs with `python -m agent_cap.metrics validate` (see
+   [How to run it](#how-to-run-it)).
 
-`report` prints the five metrics first; exact definitions are in
+`report` prints the new question's metrics and the four multi-agent metrics
+first; exact definitions are in
 [metrics.md §5](metrics.md#5-multi-agent-metrics). They use the tools each
 call made; DSH runs made before tool names were recorded need a re-export with
 `python -m agent_cap.harbor export`.
 
 ## References
 
-1. Z. Bian et al. *TokenCake: A KV-Cache-centric Serving Framework for LLM-based Multi-Agent Applications.* EuroSys 2027, [arXiv:2510.18586](https://arxiv.org/abs/2510.18586).
-2. M. Choi, A. Joshi. *Adaptive KV Retention for LLM Agents at Human-Approval Timescales.* [arXiv:2608.30830](https://arxiv.org/abs/2608.30830), 2026.
-3. Z. Pan et al. *KVFlow: Efficient Prefix Caching for Accelerating LLM-Based Multi-Agent Workflows.* [arXiv:2507.07400](https://arxiv.org/abs/2507.07400), 2025.
-4. R. Abhyankar et al. *InferCept: Efficient Intercept Support for Augmented Large Language Model Inference.* [arXiv:2402.01869](https://arxiv.org/abs/2402.01869), 2024.
-5. Y. Zheng et al. *Semantics, Workflows, and Infrastructure: Understanding Agent Serving at Production Scale.* [arXiv:2609.34432](https://arxiv.org/abs/2609.34432), 2026.
-6. Y. Kim et al. *Towards a Science of Scaling Agent Systems.* [arXiv:2512.08296](https://arxiv.org/abs/2512.08296), 2025.
-7. D. Tran, D. Kiela. *Single-Agent LLMs Outperform Multi-Agent Systems on Multi-Hop Reasoning Under Equal Thinking Token Budgets.* [arXiv:2604.02460](https://arxiv.org/abs/2604.02460), 2026.
-8. Y. Zheng et al. *AgentCgroup: Understanding and Controlling OS Resources of AI Agents.* [arXiv:2602.09345](https://arxiv.org/abs/2602.09345), 2026.
-9. *Parallelizing Tool Execution and LLM Generation for Low-Latency Agent Serving.* [arXiv:2603.18897](https://arxiv.org/abs/2603.18897), 2026.
-10. *HexAGenT: Efficient Agentic LLM Serving via Workflow- and Heterogeneity-Aware Scheduling.* [arXiv:2605.16637](https://arxiv.org/abs/2605.16637), 2026.
-11. S. Qiu et al. *MAServeBench: Benchmarking Multi-Agent LLM Serving Systems with Hierarchical Collaboration Workloads.* [arXiv:2610.40293](https://arxiv.org/abs/2610.40293), 2026.
+1. Y. Zheng et al. *AgentCgroup: Understanding and Controlling OS Resources of AI Agents.* [arXiv:2602.09345](https://arxiv.org/abs/2602.09345), 2026.
+2. *Parallelizing Tool Execution and LLM Generation for Low-Latency Agent Serving.* [arXiv:2603.18897](https://arxiv.org/abs/2603.18897), 2026.
+3. Z. Bian et al. *TokenCake: A KV-Cache-centric Serving Framework for LLM-based Multi-Agent Applications.* EuroSys 2027, [arXiv:2510.18586](https://arxiv.org/abs/2510.18586).
+4. *HexAGenT: Efficient Agentic LLM Serving via Workflow- and Heterogeneity-Aware Scheduling.* [arXiv:2605.16637](https://arxiv.org/abs/2605.16637), 2026.
+5. S. Qiu et al. *MAServeBench: Benchmarking Multi-Agent LLM Serving Systems with Hierarchical Collaboration Workloads.* [arXiv:2610.40293](https://arxiv.org/abs/2610.40293), 2026.
+6. M. Choi, A. Joshi. *Adaptive KV Retention for LLM Agents at Human-Approval Timescales.* [arXiv:2608.30830](https://arxiv.org/abs/2608.30830), 2026.
+7. Z. Pan et al. *KVFlow: Efficient Prefix Caching for Accelerating LLM-Based Multi-Agent Workflows.* [arXiv:2507.07400](https://arxiv.org/abs/2507.07400), 2025.
+8. R. Abhyankar et al. *InferCept: Efficient Intercept Support for Augmented Large Language Model Inference.* [arXiv:2402.01869](https://arxiv.org/abs/2402.01869), 2024.
+9. Y. Zheng et al. *Semantics, Workflows, and Infrastructure: Understanding Agent Serving at Production Scale.* [arXiv:2609.34432](https://arxiv.org/abs/2609.34432), 2026.
+10. Y. Kim et al. *Towards a Science of Scaling Agent Systems.* [arXiv:2512.08296](https://arxiv.org/abs/2512.08296), 2025.
+11. D. Tran, D. Kiela. *Single-Agent LLMs Outperform Multi-Agent Systems on Multi-Hop Reasoning Under Equal Thinking Token Budgets.* [arXiv:2604.02460](https://arxiv.org/abs/2604.02460), 2026.

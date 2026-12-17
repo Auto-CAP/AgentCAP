@@ -253,7 +253,7 @@ def format_validation(v: Mapping[str, Any]) -> str:
         return f"{val:.2f}x" if isinstance(val, (int, float)) else "-"
 
     lines = [
-        "Faster-GPU prediction against the other GPU (docs/multi_agent.md, metric 5)",
+        "Faster GPU: prediction against the other GPU (docs/multi_agent.md, new question)",
         f"{'tasks in both runs':44s}{v['tasks']:>10d}",
         f"{'call speedup, prefill: measured / used':44s}{x(m['prefill']):>10s}{x(u['prefill']):>10s}",
         f"{'call speedup, decode: measured / used':44s}{x(m['decode']):>10s}{x(u['decode']):>10s}",
