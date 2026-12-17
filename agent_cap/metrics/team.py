@@ -545,7 +545,7 @@ def _fmt(v: Any, kind: str = "") -> str:
 
 REPORT = [
     ("accuracy", "accuracy", "pct"),
-    ("1. Faster GPU (docs/multi_agent.md, part 1)", None, ""),
+    ("Part 1: faster GPU (docs/multi_agent.md)", None, ""),
     ("task speedup if the GPU were 2x faster", "faster_gpu.speedup_gpu_2x", "x"),
     ("   at most, with an infinitely fast GPU", "faster_gpu.speedup_gpu_inf", "x"),
     ("GPU share of the critical path", "faster_gpu.gpu_share", "pct"),
@@ -556,7 +556,7 @@ REPORT = [
     ("   start-up, wrap-up, other", "faster_gpu.other_share", "pct"),
     ("   task speedup, prefill 2x faster", "faster_gpu.speedup_prefill_2x", "x"),
     ("   task speedup, decode 2x faster", "faster_gpu.speedup_decode_2x", "x"),
-    ("2. GPU memory and compute (docs/multi_agent.md, part 2)", None, ""),
+    ("Part 2: GPU memory and compute (docs/multi_agent.md)", None, ""),
     ("1. active agents (in a model call), mean", "multi_agent.agents_in_calls", ""),
     ("   alive agents (context kept), mean", "multi_agent.agents_alive", ""),
     ("2. memory idle waiting on other agents", "kv_waiting_agents_share", "pct"),
