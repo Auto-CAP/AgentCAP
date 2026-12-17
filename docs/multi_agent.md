@@ -85,6 +85,33 @@ tools it called. No single-agent run is needed.
 The replay assumes calls run no slower in it than they did in the trace.
 Prefill time includes any time a call queued in the engine.
 
+### Validating the prediction
+
+The replay is an estimate. To check it, run the same tasks on a second GPU:
+
+1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks,
+   same model and settings.
+2. Compare:
+
+   ```bash
+   python -m agent_cap.metrics validate --results <GPU A job>/results.jsonl \
+     --other <GPU B job>/results.jsonl
+   ```
+
+   It measures how much faster each call's prefill and decode ran on B
+   (seconds per token), replays A's tasks with those speed-ups, and puts the
+   predicted task speedup next to the one B measured.
+
+- **If they agree**, the critical path explains the team's speedup, and the
+  replay can stand in for GPUs you do not have.
+- **If they do not**, something the replay leaves out matters: calls crowding
+  together on the faster GPU, or the team taking other paths.
+
+Compare over many tasks: each run takes its own path through a task, so single
+tasks differ by chance. Before GPU B is available, give its speed-ups from the
+spec sheet, e.g. `--prefill-factor 1 --decode-factor 1.43` for H100 → H200
+(HBM bandwidth 3.35 → 4.8 TB/s, the same compute).
+
 ### Potential conclusions
 
 1. **Either** the GPU is a small part of a team's critical path, and a faster
@@ -259,6 +286,10 @@ agents' KV caches, and run more tasks rather than more teammates [3] [10].
    ```bash
    python -m agent_cap.metrics report --results results/harbor/<job>/results.jsonl --gpus 2
    ```
+
+4. To check part 1's prediction, run the same tasks on a second GPU and use
+   `python -m agent_cap.metrics validate` (see
+   [Validating the prediction](#validating-the-prediction)).
 
 `report` prints part 1's metrics, then part 2's; exact definitions are in
 [metrics.md §5](metrics.md#5-multi-agent-metrics). Both use the tools each

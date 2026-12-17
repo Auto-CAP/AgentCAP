@@ -3,6 +3,7 @@
   sample   record a vLLM engine's /metrics to JSONL during a run started elsewhere
   report   the evidence for one job (single agent or team), optionally against a baseline
   subagents  how each agent of a task uses the GPU: calls, waits, GPU time, tokens, KV (with figures)
+  validate check the faster-GPU prediction against the same tasks run on another GPU
   sweep    a concurrency sweep: saturation point and what limits it, per configuration
   plot     the four figures of the argument from a sweep
 """
@@ -56,6 +57,19 @@ def cmd_report(args: argparse.Namespace) -> int:
     out = Path(args.out) if args.out else Path(args.results).parent / "team_metrics.json"
     out.write_text(json.dumps({"job": job, "baseline": base, "vs_baseline": cmp}, indent=1), encoding="utf-8")
     print(f"metrics: {out}")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    from agent_cap.metrics.critical_path import format_validation, validate
+    from agent_cap.metrics.team import load_rows
+
+    v = validate(load_rows(Path(args.results)), load_rows(Path(args.other)),
+                 prefill=args.prefill_factor, decode=args.decode_factor)
+    print(format_validation(v))
+    out = Path(args.out) if args.out else Path(args.other).parent / "faster_gpu_validation.json"
+    out.write_text(json.dumps(v, indent=1), encoding="utf-8")
+    print(f"validation: {out}")
     return 0
 
 
@@ -135,6 +149,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kv-bytes-per-token", type=float, help="KV bytes per token of the model, to report GB-s")
     p.add_argument("--out", help="default: team_metrics.json beside --results")
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("validate", help="check the faster-GPU prediction against the same tasks on another GPU")
+    p.add_argument("--results", required=True, help="results.jsonl of the run to predict from (GPU A)")
+    p.add_argument("--other", required=True, help="results.jsonl of the same tasks on the other GPU (GPU B)")
+    p.add_argument("--prefill-factor", type=float,
+                   help="how many times faster GPU B's prefill is (default: measured from the two runs' calls)")
+    p.add_argument("--decode-factor", type=float,
+                   help="how many times faster GPU B's decode is (default: measured; H100 -> H200 HBM: 1.43)")
+    p.add_argument("--out", help="default: faster_gpu_validation.json beside --other")
+    p.set_defaults(func=cmd_validate)
 
     p = sub.add_parser("sweep", help="concurrency sweep: saturation point and what limits it")
     p.add_argument("--results", nargs="+", required=True,

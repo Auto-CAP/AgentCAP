@@ -297,11 +297,11 @@ def test_compare_reports_speedup_per_memory():
 # Critical path: would a faster GPU make the team finish sooner?
 # --------------------------------------------------------------------------- #
 
-def _team_row(calls, end_s):
+def _team_row(calls, end_s, ttft=0.1):
     t0 = 1_795_000_000_000.0
     return {"task_id": "t", "eval_passed": True, "e2e_latency_s": end_s,
             "agentcard": {"agent_execution": {"started_ms": t0, "finished_ms": t0 + end_s * 1000}},
-            "turn_stats": [{"role": role, "start_ms": t0 + a * 1000, "latency_s": b - a, "ttft_s": 0.1,
+            "turn_stats": [{"role": role, "start_ms": t0 + a * 1000, "latency_s": b - a, "ttft_s": ttft,
                             "input_tokens": 100, "cached_tokens": 0, "output_tokens": 10, "tool_names": tools}
                            for role, a, b, tools in calls]}
 
@@ -347,3 +347,34 @@ def test_critical_path_of_a_single_agent_is_all_of_its_steps():
     assert cp["tools_s"] == pytest.approx(3.0)
     assert cp["other_s"] == pytest.approx(2.0)  # 1 s start-up, 1 s wrap-up
     assert replay(row, 2.0, 2.0) == pytest.approx(7.0)
+
+
+def test_validate_against_a_run_on_a_gpu_twice_as_fast(tmp_path):
+    """GPU B runs every call twice as fast; the team's tools and hand-offs take as long.
+    The replay of A's trace predicts B's task time exactly."""
+    from agent_cap.metrics.critical_path import validate
+    a = _team_row([("lead", 0, 1, ["spawn_teammate", "wait_agent"]),
+                   ("teammate-1", 1, 3, ["bash"]), ("teammate-2", 2, 4, ["bash"]),
+                   ("teammate-1", 6, 8, []), ("teammate-2", 7, 9, []),
+                   ("lead", 9, 10, [])], 10)
+    b = _team_row([("lead", 0, 0.5, ["spawn_teammate", "wait_agent"]),
+                   ("teammate-1", 0.5, 1.5, ["bash"]), ("teammate-2", 1.5, 2.5, ["bash"]),
+                   ("teammate-1", 4.5, 5.5, []), ("teammate-2", 5.5, 6.5, []),
+                   ("lead", 6.5, 7.0, [])], 7, ttft=0.05)
+    v = validate([a], [b])
+    assert v["call_speedup_measured"] == {"prefill": 2.0, "decode": 2.0}
+    assert v["speedup_measured"] == round(10 / 7, 3)
+    assert v["speedup_predicted"] == v["speedup_measured"] and v["error"] == 0
+    # before B exists: its speedups from the spec sheet
+    given = validate([a], [b], prefill=1.0, decode=2.0)
+    assert given["factors_from"] == "given" and given["speedup_predicted"] < given["speedup_measured"]
+    # the command
+    import json as _json
+    from agent_cap.metrics.cli import main as metrics_main
+    for name, row in (("a", a), ("b", b)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "results.jsonl").write_text(_json.dumps(row) + "\n", encoding="utf-8")
+    assert metrics_main(["validate", "--results", str(tmp_path / "a" / "results.jsonl"),
+                         "--other", str(tmp_path / "b" / "results.jsonl")]) == 0
+    out = _json.loads((tmp_path / "b" / "faster_gpu_validation.json").read_text())
+    assert out["speedup_measured"] == out["speedup_predicted"]

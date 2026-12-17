@@ -182,4 +182,94 @@ def faster_gpu(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     }
 
 
-__all__ = ["critical_path", "faster_gpu", "replay"]
+def call_speed(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[float]]:
+    """How fast model calls ran: prefill seconds per prompt token not cached, decode seconds
+    per output token, over calls with a first-token time."""
+    pre_s = pre_tok = dec_s = dec_tok = 0.0
+    for row in rows:
+        for r in requests_of(row):
+            if r.get("first") is None:
+                continue
+            pre, dec = _durations(r)
+            pre_s, pre_tok = pre_s + pre / 1000.0, pre_tok + max(r["input"] - r["cached"], 0)
+            dec_s, dec_tok = dec_s + dec / 1000.0, dec_tok + r["output"]
+    return {"prefill_s_per_token": pre_s / pre_tok if pre_tok else None,
+            "decode_s_per_token": dec_s / dec_tok if dec_tok else None}
+
+
+def _by_task(rows: Sequence[Mapping[str, Any]]) -> Dict[str, List[Mapping[str, Any]]]:
+    out: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+    for i, row in enumerate(rows):
+        out[str(row.get("task_id") or row.get("harbor_trial") or i)].append(row)
+    return out
+
+
+def validate(rows_a: Sequence[Mapping[str, Any]], rows_b: Sequence[Mapping[str, Any]],
+             prefill: Optional[float] = None, decode: Optional[float] = None) -> Dict[str, Any]:
+    """Check the faster-GPU prediction: the same tasks run on GPU A (``rows_a``) and GPU B
+    (``rows_b``). Replay A's tasks with B's call speed-up (measured from the two runs'
+    calls, or given as ``prefill`` and ``decode``), and compare the predicted task speedup
+    with the measured one. Tasks are matched by id; repeated runs of a task are averaged."""
+    a, b = _by_task(rows_a), _by_task(rows_b)
+    common = sorted(set(a) & set(b))
+    if not common:
+        return {"tasks": 0}
+    a_rows = [r for t in common for r in a[t]]
+    b_rows = [r for t in common for r in b[t]]
+    sa, sb = call_speed(a_rows), call_speed(b_rows)
+    measured = {"prefill": _ratio(sa["prefill_s_per_token"], sb["prefill_s_per_token"], 3),
+                "decode": _ratio(sa["decode_s_per_token"], sb["decode_s_per_token"], 3)}
+    pf = prefill if prefill is not None else measured["prefill"]
+    df = decode if decode is not None else measured["decode"]
+    out: Dict[str, Any] = {
+        "tasks": len(common),
+        "call_speedup_measured": measured,
+        "call_speedup_used": {"prefill": pf, "decode": df},
+        "factors_from": "given" if prefill is not None or decode is not None else "measured calls",
+    }
+    if not pf or not df:
+        return {**out, "note": "no first-token times: give --prefill-factor and --decode-factor"}
+
+    def mean(xs: List[Optional[float]]) -> float:
+        xs = [x for x in xs if x is not None]
+        return sum(xs) / len(xs) if xs else 0.0
+
+    t_a = sum(mean([(critical_path(r) or {}).get("task_s") for r in a[t]]) for t in common)
+    t_b = sum(mean([(critical_path(r) or {}).get("task_s") for r in b[t]]) for t in common)
+    t_pred = sum(mean([replay(r, pf, df) for r in a[t]]) for t in common)
+    predicted, actual = _ratio(t_a, t_pred, 3), _ratio(t_a, t_b, 3)
+    return {**out,
+            "task_s_a": round(t_a, 1), "task_s_b": round(t_b, 1), "task_s_b_predicted": round(t_pred, 1),
+            "speedup_predicted": predicted, "speedup_measured": actual,
+            "error": _ratio(predicted - actual, actual) if predicted and actual else None}
+
+
+def format_validation(v: Mapping[str, Any]) -> str:
+    if not v.get("tasks"):
+        return "no task in both runs (tasks are matched by task_id)"
+    m, u = v["call_speedup_measured"], v["call_speedup_used"]
+
+    def x(val: Any) -> str:
+        return f"{val:.2f}x" if isinstance(val, (int, float)) else "-"
+
+    lines = [
+        "Faster-GPU prediction against the other GPU (docs/multi_agent.md, part 1)",
+        f"{'tasks in both runs':44s}{v['tasks']:>10d}",
+        f"{'call speedup, prefill: measured / used':44s}{x(m['prefill']):>10s}{x(u['prefill']):>10s}",
+        f"{'call speedup, decode: measured / used':44s}{x(m['decode']):>10s}{x(u['decode']):>10s}",
+    ]
+    if v.get("note"):
+        return "\n".join(lines + [v["note"]])
+    err = f"{v['error']:+.1%}" if v.get("error") is not None else "-"
+    lines += [
+        f"{'task time, this GPU (s, sum over tasks)':44s}{v['task_s_a']:>10.1f}",
+        f"{'task time, other GPU: predicted':44s}{v['task_s_b_predicted']:>10.1f}",
+        f"{'task time, other GPU: measured':44s}{v['task_s_b']:>10.1f}",
+        f"{'task speedup: predicted':44s}{x(v['speedup_predicted']):>10s}",
+        f"{'task speedup: measured':44s}{x(v['speedup_measured']):>10s}",
+        f"{'prediction error':44s}{err:>10s}",
+    ]
+    return "\n".join(lines)
+
+
+__all__ = ["call_speed", "critical_path", "faster_gpu", "format_validation", "replay", "validate"]
