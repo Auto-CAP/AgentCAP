@@ -1,0 +1,105 @@
+"""python -m agent_cap.routing: data for the router benchmark (docs/router_benchmark.md).
+
+  export    one table (benchmark, task, team) -> success, cost, from team run directories
+  headroom  per benchmark: best fixed team against the per-task oracle
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from agent_cap.routing.export import export_runs, load_prices, load_task_texts, write_csv, write_table
+
+    prices = load_prices(Path(args.prices) if args.prices else None,
+                         Path(args.configs) if args.configs else None)
+    paths = []
+    for item in args.runs:  # PATH, or BENCHMARK=PATH
+        name, sep, rest = item.partition("=")
+        paths.append((name, Path(rest)) if sep and not Path(item).exists() else Path(item))
+    texts = load_task_texts(Path(args.task_text)) if args.task_text else None
+    rows, info = export_runs(paths, prices, texts)
+    if not rows:
+        print(f"no team runs found under {', '.join(args.runs)} (looking for output-data_*.jsonl "
+              "with its metadata_*.json, or results.jsonl with turn_stats)", file=sys.stderr)
+        return 1
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_table(rows, out)
+    print(f"{info['rows']} rows from {info['runs'] - len(info['runs_skipped'])} runs: "
+          f"{info['teams']} teams over {len(info['benchmarks'])} benchmarks ({', '.join(info['benchmarks'])})")
+    print(f"table: {out}")
+    if args.csv:
+        write_csv(rows, out.with_suffix(".csv"))
+        print(f"csv: {out.with_suffix('.csv')}")
+    for key, label in (("runs_skipped", "runs skipped (no metadata or no roles)"),
+                       ("models_without_price", "models without a price (their runs have no cost)")):
+        if info[key]:
+            print(f"{label}: {', '.join(info[key])}", file=sys.stderr)
+    for key, label in (("rows_without_outcome", "rows without an outcome (not evaluated)"),
+                       ("rows_without_cost", "rows without a cost"),
+                       ("rows_without_task_text", "rows without the task text (no trajectories)")):
+        if info[key]:
+            print(f"{label}: {info[key]} of {info['rows']}", file=sys.stderr)
+    return 0
+
+
+def cmd_headroom(args: argparse.Namespace) -> int:
+    from agent_cap.routing.export import load_table
+    from agent_cap.routing.headroom import format_headroom, headroom
+
+    rows = load_table(Path(args.table))
+    if not rows:
+        print(f"no rows in {args.table}", file=sys.stderr)
+        return 1
+    result = headroom(rows, splits=args.splits, train_fraction=args.train_fraction,
+                      seed=args.seed, min_coverage=args.min_coverage)
+    print(format_headroom(result))
+    out = Path(args.out) if args.out else Path(args.table).with_name("headroom.json")
+    out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    print(f"headroom: {out}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m agent_cap.routing", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("export", help="one table from team run directories")
+    p.add_argument("--runs", nargs="+", required=True, metavar="[BENCHMARK=]PATH",
+                   help="directories to search for runs (output-data_*.jsonl beside metadata_*.json, or "
+                        "results.jsonl); BENCHMARK=PATH names the benchmark of the runs under PATH")
+    p.add_argument("--task-text", help="JSON {task_id: text} or JSONL rows with task_id and prompt/question/..., "
+                                       "for runs that do not hold the task text")
+    p.add_argument("--prices", help="YAML or JSON: {model: {input: $/M, output: $/M, cached_input: $/M, "
+                                    "self_hosted: true|false}}")
+    p.add_argument("--configs", help="directory of experiment configs to read API prices from (e.g. configs/)")
+    p.add_argument("--out", default="router_table.jsonl")
+    p.add_argument("--csv", action="store_true", help="also write a flat .csv beside --out")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("headroom", help="best fixed team against the per-task oracle")
+    p.add_argument("--table", required=True, help="router_table.jsonl from export")
+    p.add_argument("--splits", type=int, default=5,
+                   help="random train/test splits to choose the fixed team on (0: choose and score on all tasks)")
+    p.add_argument("--train-fraction", type=float, default=0.5)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--min-coverage", type=float, default=0.95,
+                   help="drop teams that ran fewer than this share of a benchmark's tasks")
+    p.add_argument("--out", help="default: headroom.json beside --table")
+    p.set_defaults(func=cmd_headroom)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

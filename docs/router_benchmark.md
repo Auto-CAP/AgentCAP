@@ -110,12 +110,53 @@ Shapley analysis marks as the bottleneck of that benchmark.
 
 ## Steps
 
-1. Export one table from the existing run directories: benchmark, task, task text, planner, executor, deployment, success, cost, tokens per role, latency.
-2. Compute headroom per benchmark. **If headroom is near zero on every benchmark, stop here**: the finding is that a fixed team per domain is enough.
+1. Export one table from the existing run directories: benchmark, task, task text, planner, executor, deployment, success, cost, tokens per role, latency (`python -m agent_cap.routing export`).
+2. Compute headroom per benchmark (`python -m agent_cap.routing headroom`). **If headroom is near zero on every benchmark, stop here**: the finding is that a fixed team per domain is enough.
 3. Convert the table to the LLMRouter data format and run its routers. This is replay, with no API cost.
 4. Add RouteLLM, then adapt MasRouter and EvoRouter to the fixed workflow.
 5. Add the bottleneck-role rule.
 6. Run the repeats for noise, and fill the pairs that are missing from a benchmark's grid.
+
+## Running steps 1 and 2
+
+```bash
+python -m agent_cap.routing export --runs <run directories> --configs configs/ \
+  --prices prices.yaml --out router_table.jsonl --csv
+python -m agent_cap.routing headroom --table router_table.jsonl
+```
+
+**`export`** searches the directories for team runs and writes one row per
+task and team: outcome, cost, tokens per role, latency, task text.
+
+- It reads both run layouts: the team runner's `metadata_*.json`, `output-data_*.jsonl` and `detailed-results_*.jsonl`, and the `results.jsonl` of `python -m agent_cap.agents`.
+- API prices are taken from the experiment configs (`--configs`). Self-hosted models need an entry in the price file, in $ per million tokens (the numbers here are placeholders):
+
+  ```yaml
+  my-local-model: {input: 0.10, output: 0.46, cached_input: 0, self_hosted: true}
+  ```
+
+- It lists the models that have no price and the rows that have no outcome, cost or task text.
+- `--runs NAME=PATH` names the benchmark of the runs under a path, and `--task-text` supplies task texts, for runs that do not record them.
+- To price the same runs another way (all API, all self-hosted), export again with another price file.
+
+**`headroom`** prints, per benchmark, what step 2 needs. For the example above:
+
+```
+bench: 4 tasks, 3 teams, 1 run(s) per team and task
+  tasks no team solves / every team solves / routable: 0.0% / 25.0% / 75.0%
+  best fixed team, chosen and scored on all tasks: planner=p,executor=c (picked 1/1)
+  best single model                  -
+  mean over teams                58.3%
+  best fixed team                75.0%
+  per-task oracle               100.0%
+  headroom                      +25.0 points
+  cost per task: best fixed $0.1000, oracle $0.0400 (0.40x)
+```
+
+- By default the fixed team is chosen on half of the tasks and scored on the other half, over 5 random splits (`--splits`, `--train-fraction`); `--splits 0` chooses and scores on all tasks, as in the example.
+- *Routable* tasks are those that some teams solve and others do not: the only tasks where a router's choice changes the outcome.
+- Teams that ran fewer than 95% of a benchmark's tasks are left out, and then the tasks that a remaining team lacks (`--min-coverage`).
+- A team run several times on a task counts with its mean success. With one run per team and task, the tool warns that the headroom is an upper bound.
 
 ## Potential conclusions
 
