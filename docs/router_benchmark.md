@@ -1,0 +1,146 @@
+# Router Benchmark Plan: Can Existing Routers Find the Best Agent Team?
+
+A plan for the revised AgentCARD submission. AgentCARD finds the best
+planner and executor pair by running every pair. A router is meant to make
+that choice per task without running them all. We ask how well existing
+routers do it on real agentic tasks, with API and self-hosted models.
+
+## Prior work
+
+- Router benchmarks (RouterBench [1], RouterArena [2], LLMRouter's xRouteBench [3]) route one query to one model. Their tasks have no tools and no agent teams.
+- Multi-agent routers (MasRouter [4], EvoRouter [5], MeterRouter [6], MASA [7]) are evaluated on MMLU, GSM8K, HumanEval, MBPP and similar. Cost is API token price or a FLOPs proxy.
+- Across 21 single-model routers, the top five differ by 0.22 points and all stay 10.6 to 29.4 points below the per-query oracle [8]. A static lookup by task type recovers most of what routing gains [9].
+- We found no evaluation of routers on tool-using agent teams, or with self-hosted and hybrid deployments in the candidate set.
+
+## What AgentCARD already has
+
+- 148 planner and executor pairs over 5 agentic benchmarks (MCP-Atlas, SWE-bench, MedAgentBench, FinanceBench, IMO-AnswerBench), with API, self-hosted and hybrid costs.
+- A per-task record for every run: the outcome in `output-data_*.jsonl`, and tokens and latency per request in `detailed-results_*.jsonl`.
+- A first hint: the team picked on half of a benchmark's tasks is the best team on the other half in 4 of 5 benchmarks (Appendix C.5).
+
+The paper reports only per-benchmark averages. The benchmark below needs the
+per-task records, so it depends on the run directories of the paper's
+experiments still being available.
+
+## The routing problem
+
+- **Unit.** One task. The router sees the task text (and the benchmark name, in one variant) and picks one team before the run.
+- **Candidates.** The teams run on that benchmark: a planner model, an executor model, and where each is deployed. For example, SWE-bench has 64.
+- **Replay.** Every task was already run with every candidate, so a router's choice is scored by looking up that run. No new model calls.
+
+Routers that switch models in the middle of a run cannot be replayed this way
+and are left out (see Limits).
+
+## Routers compared
+
+| Group | Routers | Code | How it is applied |
+|---|---|---|---|
+| Per-query, many models | kNN, MLP, SVM, matrix factorization, Elo, RouterDC, GraphRouter, Hybrid-LLM, CausalLM | LLMRouter library [3], MIT | Each team is one candidate "model" |
+| Per-query, two models | RouteLLM (mf, bert, sw_ranking, causal_llm) [10] | Apache-2.0 | Strong and weak executor, planner fixed |
+| Multi-agent | MasRouter [4], EvoRouter [5] | Apache-2.0 | Workflow fixed to plan-execute; the router picks the model per role; rewards come from the replay table |
+| Ours, simple | Bottleneck-role rule | new | Per domain: a strong model for the bottleneck role (Shapley analysis on the training tasks), a cheap model for the other |
+
+MeterRouter, ProgRouter, MASA and Star have no public code and are not
+included.
+
+## Reference points
+
+| Name | Definition |
+|---|---|
+| Best single model | Best team with one model in both roles |
+| Best fixed team | The team with the highest accuracy on the training tasks of a benchmark (AgentCARD's static selection) |
+| Random at equal cost | Random teams mixed to the same cost per task |
+| Per-task oracle | For each task, the cheapest team that solves it |
+
+## Questions and metrics
+
+| # | Question | Metric |
+|---|---|---|
+| 1 | Is there anything for a router to gain? | Headroom |
+| 2 | How much of it do routers capture? | Gap closed |
+| 3 | Do routers save money at the same accuracy? | Cost to match |
+| 4 | Do routers pick the frontier's hybrid teams? | Deployment and role choices |
+
+## How each metric is computed
+
+Example: 4 test tasks and 3 teams. Team A ($0.01 per task) solves tasks 1 and
+4, team B ($0.04) solves 1 and 2, team C ($0.10) solves 1, 2 and 3.
+
+### 1. Headroom
+
+Oracle accuracy (share of tasks that at least one team solves) minus the best
+fixed team's accuracy. A second number is the oracle's cost: each task run
+with the cheapest team that solves it.
+
+Example: the best fixed team is C, 3 of 4 at $0.10. The oracle solves 4 of 4
+(A for task 4) at $0.04 per task. Headroom: **25 points**, at **2.5× lower
+cost**.
+
+### 2. Gap closed
+
+(Router accuracy minus best fixed accuracy) divided by headroom, with the
+router's cost per task no higher than the best fixed team's. The router's own
+inference cost is included.
+
+Example: a router picks A, B, C, C. It solves tasks 1, 2 and 3: 3 of 4, the
+same as C. Gap closed: **0%**.
+
+### 3. Cost to match
+
+Sweep the router's cost setting. Take the cheapest setting whose accuracy
+reaches the best fixed team's, and divide its cost per task by the best fixed
+team's.
+
+Example: the same router costs (0.01 + 0.04 + 0.10 + 0.10) / 4 = $0.0625 per
+task: **0.63×** the cost of C at the same accuracy.
+
+### 4. Deployment and role choices
+
+For the teams a router picks: the share whose executor is self-hosted, the
+share that are hybrid, and how often the router changes the planner or the
+executor away from the best fixed team. Compared with the role AgentCARD's
+Shapley analysis marks as the bottleneck of that benchmark.
+
+## Protocol
+
+- **Splits.** Within each benchmark, 5 random halves for training and testing, as in Appendix C.5. A second setting trains on four benchmarks and tests on the fifth.
+- **Inputs.** Task text only, and task text plus the benchmark name. The second tests whether a router does more than recognise the domain.
+- **Costs.** Each run is priced three ways from its recorded tokens: all API, all self-hosted, hybrid.
+- **Noise.** Agent runs vary between repeats, and an oracle built from single runs counts lucky successes. Repeat a sample of tasks 3 times per team and build the oracle from mean success.
+
+## Steps
+
+1. Export one table from the existing run directories: benchmark, task, task text, planner, executor, deployment, success, cost, tokens per role, latency.
+2. Compute headroom per benchmark. **If headroom is near zero on every benchmark, stop here**: the finding is that a fixed team per domain is enough.
+3. Convert the table to the LLMRouter data format and run its routers. This is replay, with no API cost.
+4. Add RouteLLM, then adapt MasRouter and EvoRouter to the fixed workflow.
+5. Add the bottleneck-role rule.
+6. Run the repeats for noise, and fill the pairs that are missing from a benchmark's grid.
+
+## Potential conclusions
+
+1. **Either** the per-task oracle is far above the best fixed team, so routing agent teams can pay, **or** it is close, and one team per domain is enough.
+2. **Either** existing routers close a good part of that gap, **or** they do no better than the best fixed team, as found for single-model routing [8].
+3. **Either** multi-agent routers beat per-query routers once the workflow is fixed, **or** their advantage came from choosing the workflow.
+4. **Either** routers find the hybrid teams on the frontier, **or** they stay with API teams and leave the saving from self-hosting unused.
+5. **Either** a learned router beats the bottleneck-role rule, **or** the rule is enough.
+
+## Limits
+
+- Per-step routers (ProgRouter, Relay-Router, Switchcraft) change the run itself and need live runs, not replay.
+- A benchmark has a few hundred tasks, which is little training data for a learned router. This is itself a property of agentic routing.
+- MasRouter and EvoRouter were built to choose the workflow too. Fixing it needs code changes we have not made yet; EvoRouter also needs its own training data layout.
+- The candidate set of a benchmark is the pairs AgentCARD ran, not every possible pair.
+
+## References
+
+1. Q. J. Hu et al. *RouterBench: A Benchmark for Multi-LLM Routing System.* [arXiv:2403.12031](https://arxiv.org/abs/2403.12031), 2024. Code: [withmartian/routerbench](https://github.com/withmartian/routerbench).
+2. *RouterArena: An Open Platform for Comprehensive Comparison of LLM Routers.* [ICLR 2026](https://proceedings.iclr.cc/paper_files/paper/2026/file/4987bb24bc53c198785922d1bd9e18cf-Paper-Conference.pdf).
+3. *LLMRouter: Unified Infrastructure for Developing, Evaluating, and Deploying LLM Routers.* [arXiv:2608.06867](https://arxiv.org/abs/2608.06867), 2026. Code: [ulab-uiuc/LLMRouter](https://github.com/ulab-uiuc/LLMRouter).
+4. Y. Yue et al. *MasRouter: Learning to Route LLMs for Multi-Agent Systems.* ACL 2025, [arXiv:2502.11133](https://arxiv.org/abs/2502.11133). Code: [yanweiyue/masrouter](https://github.com/yanweiyue/masrouter).
+5. *EvoRouter: Cost-Efficient Multi-Agent Routing via Insight-Guided On-Policy Distillation.* [arXiv:2610.35690](https://arxiv.org/abs/2610.35690), 2026. Code: [CenYangtze/EvoRouter](https://github.com/CenYangtze/EvoRouter).
+6. *MeterRouter: Budget-Aware Dynamic Routing for Multi-Agent Systems.* [arXiv:2611.34327](https://arxiv.org/abs/2611.34327), 2026.
+7. *MASA: Multi-Agent Asynchronous Structural Adaptation for Efficient Heterogeneous Agent Systems.* [arXiv:2611.40631](https://arxiv.org/abs/2611.40631), 2026.
+8. *The Routing Plateau: Understanding the Accuracy Limits of LLM Routers.* [arXiv:2606.07587](https://arxiv.org/abs/2606.07587), 2026.
+9. *Most of the LLM Routing Gap Is Task Type.* [arXiv:2608.23023](https://arxiv.org/abs/2608.23023), 2026.
+10. I. Ong et al. *RouteLLM: Learning to Route LLMs with Preference Data.* ICLR 2025, [arXiv:2406.18665](https://arxiv.org/abs/2406.18665). Code: [lm-sys/RouteLLM](https://github.com/lm-sys/RouteLLM).
