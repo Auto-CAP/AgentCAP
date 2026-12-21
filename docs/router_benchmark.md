@@ -7,10 +7,12 @@ routers do it on real agentic tasks, with API and self-hosted models.
 
 ## Prior work
 
-- Router benchmarks (RouterBench [1], RouterArena [2], LLMRouter's xRouteBench [3]) route one query to one model. Their tasks have no tools and no agent teams.
+- Router benchmarks (RouterBench [1], RouterArena [2], LLMRouter's xRouteBench [3], LLMRouterBench [11]) route one query to one model. Their tasks are single-turn questions, with no tools and no agent teams.
+- TwinRouterBench [12] is the closest: it routes each step of a single agent's run (SWE-bench Verified, BFCL, PinchBench) to one of four model tiers. It has no teams or roles, and prices API tokens only.
+- Outcomes are recorded once per query and model and replayed; none of these benchmarks measures how much a rerun changes the outcome, so their oracles count lucky successes.
 - Multi-agent routers (MasRouter [4], EvoRouter [5], MeterRouter [6], MASA [7]) are evaluated on MMLU, GSM8K, HumanEval, MBPP and similar. Cost is API token price or a FLOPs proxy.
 - Across 21 single-model routers, the top five differ by 0.22 points and all stay 10.6 to 29.4 points below the per-query oracle [8]. A static lookup by task type recovers most of what routing gains [9].
-- We found no evaluation of routers on tool-using agent teams, or with self-hosted and hybrid deployments in the candidate set.
+- We found no benchmark that scores the choice of a model per role of an agent team on real tasks, or that puts self-hosted and hybrid deployments, with their GPU cost, in the candidate set.
 
 ## What AgentCARD already has
 
@@ -185,3 +187,5 @@ bench: 4 tasks, 3 teams, 1 run(s) per team and task
 8. *The Routing Plateau: Understanding the Accuracy Limits of LLM Routers.* [arXiv:2606.07587](https://arxiv.org/abs/2606.07587), 2026.
 9. *Most of the LLM Routing Gap Is Task Type.* [arXiv:2608.23023](https://arxiv.org/abs/2608.23023), 2026.
 10. I. Ong et al. *RouteLLM: Learning to Route LLMs with Preference Data.* ICLR 2025, [arXiv:2406.18665](https://arxiv.org/abs/2406.18665). Code: [lm-sys/RouteLLM](https://github.com/lm-sys/RouteLLM).
+11. *LLMRouterBench: A Massive Benchmark and Unified Framework for LLM Routing.* [arXiv:2601.07206](https://arxiv.org/abs/2601.07206), 2026.
+12. *TwinRouterBench: Generating Training Data and Evaluating LLM Routers in Agent Workflows.* [arXiv:2605.18859](https://arxiv.org/abs/2605.18859), 2026.
