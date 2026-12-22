@@ -136,8 +136,8 @@ prefill time includes any time a call queued in the engine. Exact definitions:
 1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks, same
    model, and **the same engine settings**. A different batch limit, prefill
    chunk size, context length or CUDA graph setting changes the speed of the
-   calls too, and would be counted as the GPU's. For DeepSeek-V4.1-Flash there
-   is a [matched pair of deployments](#a-matched-pair-h100-and-h200).
+   calls too, and would be counted as the GPU's. There are two
+   [matched pairs of deployments](#matched-pairs-h100-and-h200).
 2. Compare the two runs:
 
    ```bash
@@ -158,18 +158,31 @@ with B's speed-ups from the spec sheet: e.g. `--prefill-factor 1
 --decode-factor 1.43` for H100 → H200 (HBM bandwidth 3.35 → 4.8 TB/s, the same
 compute).
 
-### A matched pair: H100 and H200
+### Matched pairs: H100 and H200
 
-`k8s/serve_dsv41_flash_1214_sglang_h100x4_compare.yaml` and
-`..._h200x4_compare.yaml` serve DeepSeek-V4.1-Flash-1214 with SGLang and the
-same settings on 4 GPUs each.
+Two models, each with one file per GPU in `k8s/`. The two files of a pair have
+the same engine, settings and KV pool size, so that the comparison measures
+speed and not memory size.
 
-1. Start the H100 server, and the H200 server once the first is up (the
-   commands are at the top of the files). The second takes the KV pool size of
-   the first, so that the comparison measures speed and not memory size. Its log
-   ends with the settings that still differ, as the engines resolved them: check
-   that none of them affects speed.
-2. Run the same tasks against both, one after the other:
+| Model | Files | GPUs | Use it for |
+| :--- | :--- | :--- | :--- |
+| Qwen3.8-27B-FP8, vLLM | `serve_qwen38_27b_fp8_vllm_{h100x2,h200x2}_compare.yaml` | 2 | the main result: the model fits both GPUs easily |
+| DeepSeek-V4.1-Flash-1214, SGLang | `serve_dsv41_flash_1214_sglang_{h100x4,h200x4}_compare.yaml` | 4 | a second, larger model; see the limits below |
+
+1. Start both servers (the commands are at the top of the files). For DeepSeek
+   start the H100 server first: the H200 server takes its KV pool size from it.
+   The log of the second server lists what still differs between the two: check
+   that nothing but the GPU affects speed.
+2. Run the same tasks against both, one after the other. Qwen:
+
+   ```bash
+   MODEL=Qwen/Qwen3.8-27B-FP8 CONTEXT_WINDOW=262144 MAX_TOKENS=65536 TAG=qwen38-h100x2 \
+     BASE_URL=http://localhost:30000/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
+   MODEL=Qwen/Qwen3.8-27B-FP8 CONTEXT_WINDOW=262144 MAX_TOKENS=65536 TAG=qwen38-h200x2 \
+     BASE_URL=http://localhost:30001/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
+   ```
+
+   DeepSeek:
 
    ```bash
    MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 CONCURRENCY=2 TAG=dsv41-h100x4 \
@@ -178,11 +191,15 @@ same settings on 4 GPUs each.
      BASE_URL=http://localhost:30001/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
    ```
 
-   The servers run 6 requests at once: two teams of three agents. With more
-   tasks at once, calls also wait for a place in the batch.
+   The DeepSeek servers run 6 requests at once: two teams of three agents. With
+   more tasks at once, calls also wait for a place in the batch.
 3. Compare the two `results.jsonl` with `validate`, as above.
 
-What this pair can and cannot show:
+With the KV pool left to the engine (`KV_POOL_BYTES` or `KV_POOL_FROM` empty),
+the H200 server uses all of its memory. Comparing that run with the capped one
+shows what the extra memory adds.
+
+Limits of the DeepSeek pair:
 
 - The model barely fits on 4× H100 (307 GB of weights on 320 GB), so both run
   without CUDA graphs and with small prefill chunks. The CPU then takes a larger
@@ -190,8 +207,6 @@ What this pair can and cannot show:
   than between two servers with room to spare.
 - Its Engram tables are looked up in CPU memory, so the two hosts' CPUs are part
   of the comparison.
-- With `KV_POOL_FROM` empty, the H200 server uses all of its memory. Comparing
-  that run with the capped one shows what the extra memory adds.
 
 ### Potential conclusions
 

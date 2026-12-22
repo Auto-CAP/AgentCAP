@@ -1,0 +1,163 @@
+# GPU A of the faster-GPU comparison (docs/multi_agent.md): Qwen3.8-27B-FP8 on 2x H100 80GB.
+# GPU B is serve_qwen38_27b_fp8_vllm_h200x2_compare.yaml. They can start in any order.
+#
+# Both files run the same script with the same engine settings; only the GPU, the names and the two
+# GPU_SETUP / COMPARE_WITH variables differ (tests/test_compare_manifests.py checks it). Change a
+# setting in both files or in neither. What makes the servers comparable:
+#   - the image is pinned: "nightly" is another vLLM every day, and a node may still hold an old one;
+#   - KV_POOL_BYTES gives both the same KV pool, so that the comparison measures a faster GPU, not one
+#     that holds more contexts. 40 GiB per GPU is about 1.3M tokens, less than the 1.4M that 2x H100
+#     hold with 90% of their memory. "" uses 90% of the memory instead.
+#
+#   kubectl -n eidf230ns create -f k8s/serve_qwen38_27b_fp8_vllm_h100x2_compare.yaml
+#   kubectl -n eidf230ns logs -l app=vllm-qwen38-cmp-h100x2 -f    # wait for "compare: h100x2 is up"
+#   bash k8s/port_forward_llm.sh vllm-qwen38-cmp-h100x2 30000
+#
+# Stop (frees the 2 GPUs):
+#   kubectl -n eidf230ns delete job,svc -l app=vllm-qwen38-cmp-h100x2
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: vllm-qwen38-cmp-h100x2-
+  namespace: eidf230ns
+  labels:
+    app: vllm-qwen38-cmp-h100x2
+    kueue.x-k8s.io/queue-name: eidf230ns-user-queue
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels:
+        app: vllm-qwen38-cmp-h100x2
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+      securityContext:
+        fsGroup: 2000
+        fsGroupChangePolicy: OnRootMismatch
+      volumes:
+        - name: llm-cache
+          persistentVolumeClaim:
+            claimName: llm-cache-pvc
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Gi
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              nvidia-smi -L
+              SETUP_DIR="/workspace/gpu-compare/qwen38-27b-fp8"   # on the shared volume: one file per GPU
+              mkdir -p "$SETUP_DIR"
+
+              KV_POOL=(--gpu-memory-utilization 0.90)
+              if [ -n "$KV_POOL_BYTES" ]; then KV_POOL=(--kv-cache-memory-bytes "$KV_POOL_BYTES"); fi
+
+              # Once the server is up, keep what it runs with, and list what differs from COMPARE_WITH's.
+              python3 - "$SETUP_DIR" "$GPU_SETUP" "$COMPARE_WITH" <<'PY' &
+              import json, os, re, subprocess, sys, time, urllib.request
+              from importlib.metadata import version
+              setup_dir, name, other = sys.argv[1:4]
+              def get(path):
+                  return urllib.request.urlopen("http://127.0.0.1:8000" + path, timeout=30).read().decode()
+              while True:
+                  try:
+                      get("/health")
+                      metrics = get("/metrics")
+                      break
+                  except OSError:
+                      time.sleep(10)
+              cache = re.search(r"^vllm:cache_config_info\{(.*)\}", metrics, re.M)
+              info = {f"cache.{k}": v for k, v in re.findall(r'(\w+)="([^"]*)"', cache.group(1) if cache else "")}
+              info["vllm"] = version("vllm")
+              smi = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"], capture_output=True, text=True)
+              info["gpu"], info["driver"] = (smi.stdout.splitlines() or ["?, ?"])[0].split(", ")
+              cpu = re.search(r"^model name\s*: (.*)", open("/proc/cpuinfo").read(), re.M)
+              info["cpu"] = cpu.group(1) if cpu else "?"
+              path = f"{setup_dir}/{name}.json"
+              with open(path + ".tmp", "w") as f:
+                  json.dump(info, f, indent=1)
+              os.replace(path + ".tmp", path)
+              print(f"compare: {name} is up, KV blocks {info.get('cache.num_gpu_blocks')}, setup in {path}", flush=True)
+              if os.path.exists(f"{setup_dir}/{other}.json"):
+                  base = json.load(open(f"{setup_dir}/{other}.json"))
+                  diff = {k: (base.get(k), info.get(k)) for k in sorted(base.keys() | info.keys()) if base.get(k) != info.get(k)}
+                  print(f"compare: {len(diff)} settings differ from {other}", flush=True)
+                  for k, (a, b) in diff.items():
+                      print(f"compare:   {k}: {other} {a!r}, {name} {b!r}", flush=True)
+              else:
+                  print(f"compare: {other} has not been up yet; it will list the differences", flush=True)
+              PY
+
+              echo "compare: starting $GPU_SETUP with ${KV_POOL[*]}"
+              exec vllm serve Qwen/Qwen3.8-27B-FP8 \
+                --served-model-name Qwen/Qwen3.8-27B-FP8 \
+                --host 0.0.0.0 --port 8000 \
+                --tensor-parallel-size 2 \
+                --language-model-only \
+                --max-model-len 262144 \
+                --max-num-seqs 64 \
+                --max-num-batched-tokens 8192 \
+                "${KV_POOL[@]}" \
+                --enable-auto-tool-choice \
+                --tool-call-parser qwen3_coder \
+                --reasoning-parser qwen3 \
+                --enable-prompt-tokens-details
+          ports:
+            - containerPort: 8000
+          env:
+            - name: GPU_SETUP
+              value: h100x2
+            - name: COMPARE_WITH
+              value: h200x2
+            - name: KV_POOL_BYTES
+              value: "42949672960"
+            - name: VLLM_ENGINE_READY_TIMEOUT_S
+              value: "1800"
+            - name: VLLM_USE_RUST_FRONTEND
+              value: "1"
+            - name: HF_HOME
+              value: /workspace/hf_cache
+            - name: VLLM_CACHE_ROOT
+              value: /workspace/vllm-cache
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /workspace/flashinfer-cache
+            - name: TRITON_CACHE_DIR
+              value: /workspace/triton-cache
+          resources:
+            requests:
+              cpu: "16"
+              memory: 128Gi
+              nvidia.com/gpu: "2"
+            limits:
+              cpu: "16"
+              memory: 128Gi
+              nvidia.com/gpu: "2"
+          volumeMounts:
+            - name: llm-cache
+              mountPath: /workspace
+            - name: dshm
+              mountPath: /dev/shm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen38-cmp-h100x2
+  namespace: eidf230ns
+  labels:
+    app: vllm-qwen38-cmp-h100x2
+spec:
+  selector:
+    app: vllm-qwen38-cmp-h100x2
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: NodePort

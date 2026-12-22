@@ -1,4 +1,4 @@
-"""The H100 and H200 manifests of the faster-GPU comparison differ in the GPU and nothing else."""
+"""The pairs of H100 and H200 manifests of the faster-GPU comparison differ in the GPU and nothing else."""
 
 import copy
 import json
@@ -12,11 +12,16 @@ import pytest
 import yaml
 
 K8S = Path(__file__).resolve().parents[1] / "k8s"
-GPUS = ("h100x4", "h200x4")
+FILES = {  # setup -> (file, app label, the other server's variable and its value)
+    "h100x4": ("serve_dsv41_flash_1214_sglang", "sglang-dsv41-cmp", "KV_POOL_FROM", ""),
+    "h200x4": ("serve_dsv41_flash_1214_sglang", "sglang-dsv41-cmp", "KV_POOL_FROM", "h100x4"),
+    "h100x2": ("serve_qwen38_27b_fp8_vllm", "vllm-qwen38-cmp", "COMPARE_WITH", "h200x2"),
+    "h200x2": ("serve_qwen38_27b_fp8_vllm", "vllm-qwen38-cmp", "COMPARE_WITH", "h100x2"),
+}
 
 
 def _load(gpu):
-    job, service = yaml.safe_load_all((K8S / f"serve_dsv41_flash_1214_sglang_{gpu}_compare.yaml").read_text())
+    job, service = yaml.safe_load_all((K8S / f"{FILES[gpu][0]}_{gpu}_compare.yaml").read_text())
     return job, service
 
 
@@ -24,23 +29,25 @@ def _container(gpu):
     return _load(gpu)[0]["spec"]["template"]["spec"]["containers"][0]
 
 
-def test_only_the_gpu_and_the_names_differ():
+@pytest.mark.parametrize("a, b", [("h100x4", "h200x4"), ("h100x2", "h200x2")])
+def test_only_the_gpu_and_the_names_differ(a, b):
     def neutral(gpu):
         job, service = copy.deepcopy(_load(gpu))
         pod = job["spec"]["template"]["spec"]
         pod["nodeSelector"].pop("nvidia.com/gpu.product")
         env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
         assert env.pop("GPU_SETUP") == gpu
-        assert env.pop("KV_POOL_FROM") == {"h100x4": "", "h200x4": "h100x4"}[gpu]
+        assert env.pop(FILES[gpu][2]) == FILES[gpu][3]
         pod["containers"][0]["env"] = env
         return json.dumps([job, service]).replace(gpu, "GPU")
-    assert neutral("h100x4") == neutral("h200x4")
+    assert neutral(a) == neutral(b)
+    assert "@sha256:" in _container(a)["image"]  # a moving tag could be another engine on each node
 
 
-@pytest.mark.parametrize("gpu", GPUS)
+@pytest.mark.parametrize("gpu", FILES)
 def test_the_service_reaches_only_its_own_server(gpu):
     job, service = _load(gpu)
-    app = f"sglang-dsv41-cmp-{gpu}"
+    app = f"{FILES[gpu][1]}-{gpu}"
     assert service["metadata"]["name"] == app and service["spec"]["selector"] == {"app": app}
     assert job["spec"]["template"]["metadata"]["labels"]["app"] == app
 
@@ -63,16 +70,35 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", int(opt("--port"))), H).serve_forever()
 '''
 
+FAKE_VLLM = '''#!/usr/bin/env python3
+import sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+args = sys.argv[1:]
+opt = lambda name, default=None: args[args.index(name) + 1] if name in args else default
+blocks = int(opt("--kv-cache-memory-bytes", int(open("capacity").read()) * 2**20)) // 2**20
+born = time.time()
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if time.time() - born > 0.5 else 503); self.end_headers()
+        self.wfile.write(f'vllm:cache_config_info{{block_size="16",num_gpu_blocks="{blocks}"}} 1.0\\n'.encode())
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", int(opt("--port"))), H).serve_forever()
+'''
 
-def _start(gpu, root, capacity, wait_for):
+
+def _start(gpu, root, capacity, wait_for, **env_changes):
     """Run the container's script against a stand-in for the engine; its output until ``wait_for``."""
-    work = root / gpu
+    work = root / f"{gpu}-{len(list(root.iterdir())) if root.exists() else 0}"
     (work / "sglang").mkdir(parents=True)
     (work / "sglang" / "launch_server.py").write_text(FAKE_ENGINE)
     (work / "huggingface_hub.py").write_text("def snapshot_download(**k): return k['local_dir']\n")
     (work / "capacity").write_text(str(capacity))
-    (work / "nvidia-smi").write_text("#!/bin/sh\necho GPU\n")
-    (work / "nvidia-smi").chmod(0o755)
+    (work / "nvidia-smi").write_text(f"#!/bin/sh\necho {gpu[:4]}, 580.1\n")
+    (work / "vllm").write_text(FAKE_VLLM)
+    (work / "vllm-0.35.0.dist-info").mkdir()
+    (work / "vllm-0.35.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: vllm\nVersion: 0.35.0\n")
+    for tool in ("nvidia-smi", "vllm"):
+        (work / tool).chmod(0o755)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = str(s.getsockname()[1])
@@ -80,9 +106,8 @@ def _start(gpu, root, capacity, wait_for):
     script = c["args"][0]
     for old, new in (("/workspace", str(root / "workspace")), ("/root/.cache", str(root / "cache")),
                      ("8000", port), ("time.sleep(10)", "time.sleep(0.1)")):
-        assert old in script
         script = script.replace(old, new)
-    env = {**os.environ, **{e["name"]: e["value"] for e in c["env"]}, "PATH": f"{work}:{os.environ['PATH']}", "PYTHONPATH": str(work)}
+    env = {**os.environ, **{e["name"]: e["value"] for e in c["env"]}, "PATH": f"{work}:{os.environ['PATH']}", "PYTHONPATH": str(work), **env_changes}
     log = (work / "log").open("w+")
     proc = subprocess.Popen([*c["command"], script], cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -107,3 +132,14 @@ def test_the_h200_server_gets_the_h100_kv_pool_and_reports_other_differences(tmp
     assert "compare: starting h200x4, KV pool 250000" in out and "h200x4 is up, KV pool 250000 tokens" in out
     # the pool and the prefill chunks agree; what does differ is named, the seed and command are not
     assert "compare: 1 settings differ from h100x4" in out and "gpu_id: h100x4 250000, h200x4 900000" in out
+
+
+def test_the_qwen_servers_have_the_same_kv_pool_in_any_order(tmp_path):
+    _, out = _start("h200x2", tmp_path, 100_000, "has not been up yet")
+    assert "--kv-cache-memory-bytes 42949672960" in out and "h200x2 is up, KV blocks 40960" in out
+    _, out = _start("h100x2", tmp_path, 60_000, "settings differ")
+    assert "h100x2 is up, KV blocks 40960" in out
+    assert "compare: 1 settings differ from h200x2" in out and "gpu: h200x2 'h200', h100x2 'h100'" in out
+    # with the pool left to the engine, the larger GPU has a larger one, and the log says so
+    _, out = _start("h200x2", tmp_path, 100_000, "settings differ", KV_POOL_BYTES="")
+    assert "--gpu-memory-utilization 0.90" in out and "cache.num_gpu_blocks: h100x2 '40960', h200x2 '100000'" in out
