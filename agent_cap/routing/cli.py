@@ -2,6 +2,7 @@
 
   export    one table (benchmark, task, team) -> success, cost, from team run directories
   headroom  per benchmark: best fixed team against the per-task oracle
+  evaluate  per router: gap closed, cost to match, deployment and role choices
 """
 
 from __future__ import annotations
@@ -66,6 +67,22 @@ def cmd_headroom(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    from agent_cap.routing.evaluate import evaluate, format_evaluation, load_choices
+    from agent_cap.routing.export import load_table
+
+    try:
+        result = evaluate(load_table(Path(args.table)), load_choices([Path(p) for p in args.choices]), args.min_coverage)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(format_evaluation(result))
+    out = Path(args.out) if args.out else Path(args.table).with_name("router_eval.json")
+    out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    print(f"evaluation: {out}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m agent_cap.routing", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -93,6 +110,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="drop teams that ran fewer than this share of a benchmark's tasks")
     p.add_argument("--out", help="default: headroom.json beside --table")
     p.set_defaults(func=cmd_headroom)
+
+    p = sub.add_parser("evaluate", help="score routers' choices by replay against the table")
+    p.add_argument("--table", required=True, help="router_table.jsonl from export")
+    p.add_argument("--choices", nargs="+", required=True,
+                   help="JSONL of {task_id, team} rows, optionally with router, benchmark, setting, split, router_cost_usd")
+    p.add_argument("--min-coverage", type=float, default=0.95,
+                   help="drop teams that ran fewer than this share of a benchmark's tasks")
+    p.add_argument("--out", help="default: router_eval.json beside --table")
+    p.set_defaults(func=cmd_evaluate)
     return parser
 
 

@@ -5,6 +5,7 @@ import json
 import pytest
 
 from agent_cap.routing.cli import main as routing_main
+from agent_cap.routing.evaluate import evaluate, load_choices, random_mix, shapley
 from agent_cap.routing.export import export_runs, load_prices, load_table
 from agent_cap.routing.headroom import benchmark_headroom, headroom
 
@@ -221,3 +222,133 @@ def test_cli_names_the_benchmark_and_fills_task_texts(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "mybench: 2 tasks, 2 teams" in out and "best single model" in out
     assert json.loads((tmp_path / "headroom.json").read_text())["mybench"]["best_single_model_accuracy"] == 1.0
+
+
+# --------------------------------------------------------------------------- #
+# Metrics 2 to 4: gap closed, cost to match, deployment and role choices
+# --------------------------------------------------------------------------- #
+
+A, B, C = ("planner=p,executor=a", "planner=p,executor=b", "planner=p,executor=c")
+
+
+def _choices(path, picks, **fields):
+    with path.open("a") as f:
+        for task, team in picks.items():
+            f.write(json.dumps({"task_id": task, "team": team, **fields}) + "\n")
+    return path
+
+
+def _table(cells):
+    """Rows from {task: {(planner, executor): (success, cost)}}; model names ending in _local are self-hosted."""
+    return [{"benchmark": "bench", "task_id": task, "team": f"planner={p},executor={e}", "success": ok, "cost_usd": cost,
+             "roles": {"planner": {"model": p, "self_hosted": p.endswith("_local")},
+                       "executor": {"model": e, "self_hosted": e.endswith("_local")}}}
+            for task, teams in cells.items() for (p, e), (ok, cost) in teams.items()]
+
+
+def test_evaluate_the_documented_example(example, tmp_path, capsys):
+    """docs/router_benchmark.md: the router picks A, B, C, C: 3 of 4 like team C, at $0.0625 instead of $0.10."""
+    root, prices = example
+    table = tmp_path / "table.jsonl"
+    routing_main(["export", "--runs", str(root), "--prices", str(prices), "--out", str(table)])
+    choices = _choices(tmp_path / "myrouter.jsonl", {"t1": A, "t2": B, "t3": C, "t4": C})
+    assert routing_main(["evaluate", "--table", str(table), "--choices", str(choices)]) == 0
+    e = json.loads((tmp_path / "router_eval.json").read_text())["bench"]["myrouter"]
+    assert e["headroom"] == 0.25 and e["gap_closed"] == 0.0
+    assert e["cost_to_match"] == pytest.approx(0.625)
+    s = e["settings"][0]
+    assert s["accuracy"] == 0.75 and s["cost_usd"] == pytest.approx(0.0625)
+    # teams A ($0.01, 50%) and C ($0.10, 75%) mixed to $0.0625: 7/12 of the tasks go to C
+    assert s["random_accuracy"] == pytest.approx(0.5 + 0.25 * 7 / 12, abs=1e-4)
+    assert s["self_hosted_executor"] == 0.5 and s["hybrid"] == 0.5  # C, twice
+    assert s["changed"] == {"planner": 0.0, "executor": 0.5} and e["role_changed_most"] == "executor"
+    assert e["role_criticality"] is None and e["hindsight"] is True
+    out = capsys.readouterr().out
+    assert "gap closed: 0.0%" in out and "cost to match: 0.625x" in out and "hindsight" in out
+
+
+def test_perfect_router_closes_the_gap_and_pays_for_itself(example):
+    root, prices = example
+    rows, _ = export_runs([root], load_prices(prices))
+    picks = [{"task_id": t, "team": team} for t, team in (("t1", A), ("t2", B), ("t3", C), ("t4", A))]
+
+    def run(router_cost):
+        return evaluate(rows, [{"benchmark": None, "router": "r", "setting": "", "split": "0",
+                                "router_cost_usd": router_cost, **c} for c in picks])["bench"]["r"]
+    e = run(0.0)
+    assert e["gap_closed"] == 1.0 and e["cost_to_match"] == pytest.approx(0.4)
+    # the router's own cost counts: at $0.07 per call it is over the best fixed team's budget
+    e = run(0.07)
+    assert e["settings"][0]["cost_usd"] == pytest.approx(0.11) and e["settings"][0]["within_budget"] is False
+    assert e["gap_closed"] is None and e["cost_to_match"] == pytest.approx(1.1)
+
+
+def test_settings_are_swept_for_budget_and_for_cost(example, tmp_path):
+    root, prices = example
+    rows, _ = export_runs([root], load_prices(prices))
+    f = tmp_path / "r.jsonl"
+    _choices(f, {"t1": A, "t2": A, "t3": A, "t4": A}, setting="cheap")     # 2 of 4 at $0.01
+    _choices(f, {"t1": A, "t2": B, "t3": A, "t4": A}, setting="middle")    # 3 of 4 at $0.0175
+    _choices(f, {"t1": C, "t2": C, "t3": C, "t4": A}, setting="strong")    # 4 of 4 at $0.0775
+    e = evaluate(rows, load_choices([f]))["bench"]["r"]
+    assert e["gap_closed"] == 1.0 and e["gap_closed_setting"] == "strong"
+    assert e["cost_to_match"] == pytest.approx(0.175) and e["cost_to_match_setting"] == "middle"
+
+
+def test_fixed_team_is_chosen_on_the_tasks_the_router_did_not_answer():
+    """On t1-t2 team x is best, on t3-t4 team y is. A router tested on t3-t4 is compared with x."""
+    x, y = ("x", "x"), ("y", "y")
+    rows = _table({"t1": {x: (True, 1.0), y: (False, 1.0)}, "t2": {x: (True, 1.0), y: (False, 1.0)},
+                   "t3": {x: (False, 1.0), y: (True, 1.0)}, "t4": {x: (True, 1.0), y: (True, 1.0)}})
+    choice = {"benchmark": "bench", "router": "r", "setting": "", "router_cost_usd": 0.0}
+    team = "planner=y,executor=y"
+    e = evaluate(rows, [{**choice, "split": "0", "task_id": t, "team": team} for t in ("t3", "t4")])["bench"]["r"]
+    assert e["hindsight"] is False and e["best_fixed_teams"] == ["planner=x,executor=x"]
+    assert (e["best_fixed_accuracy"], e["oracle_accuracy"], e["gap_closed"]) == (0.5, 1.0, 1.0)
+    # a second split without headroom (x solves both) does not break the ratio: it is taken on the averages
+    e = evaluate(rows, [{**choice, "split": s, "task_id": t, "team": team}
+                        for s, ts in (("0", ("t3", "t4")), ("1", ("t1", "t4"))) for t in ts])["bench"]["r"]
+    assert e["splits"] == 2 and e["headroom"] == 0.25 and e["gap_closed"] == 0.0
+
+
+def test_choices_the_table_cannot_score_are_reported(example):
+    root, prices = example
+    rows, _ = export_runs([root], load_prices(prices))
+    base = {"benchmark": None, "router": "r", "setting": "", "split": "0", "router_cost_usd": 0.0}
+    e = evaluate(rows, [{**base, "task_id": "t1", "team": A}, {**base, "task_id": "t2", "team": "planner=p,executor=zzz"},
+                        {**base, "task_id": "nope", "team": A}])["bench"]["r"]
+    assert e["test_tasks"] == 1 and e["unscored_tasks"] == 2
+    assert "note" in evaluate(rows, [{**base, "task_id": "nope", "team": A}])["bench"]["r"]
+    with pytest.raises(ValueError, match="two choices"):
+        evaluate(rows, [{**base, "task_id": "t1", "team": A}] * 2)
+    with pytest.raises(ValueError, match="not in the table"):
+        evaluate(rows, [{**base, "benchmark": "other", "task_id": "t1", "team": A}])
+
+
+@pytest.mark.parametrize("cells, planner, executor", [
+    ((60.0, 88.0, 62.0, 92.0), 29.0, 3.0),    # MedAgentBench, Qwen3.5-4B to 27B: planner-critical
+    ((28.7, 20.0, 60.0, 57.3), -5.7, 34.3),   # FinanceBench: executor-critical
+    ((20.2, 54.7, 52.0, 68.0), 25.3, 22.6),   # SWEBench, MiniMax-M2.7 to GLM-5.1
+])
+def test_shapley_reproduces_the_paper(cells, planner, executor):
+    assert shapley(*cells) == (pytest.approx(planner, abs=0.06), pytest.approx(executor, abs=0.06))
+
+
+def test_role_changes_against_the_bottleneck_role():
+    """Upgrading the executor from w to s solves every task, upgrading the planner none."""
+    teams = {("w", "w"): (False, 0.1), ("s", "w"): (False, 0.2), ("w", "s_local"): (True, 0.3), ("s", "s"): (True, 0.4),
+             ("w", "s"): (True, 0.35)}
+    rows = _table({f"t{i}": teams for i in range(4)})
+    base = {"benchmark": "bench", "router": "r", "setting": "", "split": "0", "router_cost_usd": 0.0}
+    e = evaluate(rows, [{**base, "task_id": f"t{i}", "team": "planner=w,executor=w"} for i in range(4)])["bench"]["r"]
+    assert e["best_fixed_teams"] == ["planner=w,executor=s_local"]
+    assert e["role_criticality"] == {"planner": 0.0, "executor": 1.0, "pairs": 1, "bottleneck": "executor"}
+    assert e["role_changed_most"] == "executor" and e["changes_bottleneck_role"] is True
+    assert e["cost_to_match"] is None  # never as accurate as the fixed team
+
+
+def test_random_mix_uses_the_hull_and_its_ends():
+    points = {"cheap": (0.4, 1.0), "bad": (0.5, 3.0), "good": (0.8, 5.0), "waste": (0.7, 9.0)}
+    assert random_mix(points, 3.0) == {"cheap": pytest.approx(0.5), "good": pytest.approx(0.5)}  # 60%, "bad" gives 50%
+    assert random_mix(points, 0.5) == {"cheap": 1.0} and random_mix(points, 20.0) == {"good": 1.0}
+    assert random_mix({"a": (0.4, None)}, 1.0) is None

@@ -51,7 +51,7 @@ included.
 |---|---|
 | Best single model | Best team with one model in both roles |
 | Best fixed team | The team with the highest accuracy on the training tasks of a benchmark (AgentCARD's static selection) |
-| Random at equal cost | Random teams mixed to the same cost per task |
+| Random at equal cost | The most accurate random mix of teams with the router's cost per task, chosen on the training tasks without looking at the task |
 | Per-task oracle | For each task, the cheapest team that solves it |
 
 ## Questions and metrics
@@ -94,7 +94,7 @@ reaches the best fixed team's, and divide its cost per task by the best fixed
 team's.
 
 Example: the same router costs (0.01 + 0.04 + 0.10 + 0.10) / 4 = $0.0625 per
-task: **0.63×** the cost of C at the same accuracy.
+task: **0.625×** the cost of C at the same accuracy.
 
 ### 4. Deployment and role choices
 
@@ -102,6 +102,10 @@ For the teams a router picks: the share whose executor is self-hosted, the
 share that are hybrid, and how often the router changes the planner or the
 executor away from the best fixed team. Compared with the role AgentCARD's
 Shapley analysis marks as the bottleneck of that benchmark.
+
+Example, if C's executor is self-hosted: the picks A, B, C, C have a
+self-hosted executor **50%** of the time, and change the executor from the best
+fixed team C **50%** of the time and the planner never.
 
 ## Protocol
 
@@ -159,6 +163,44 @@ bench: 4 tasks, 3 teams, 1 run(s) per team and task
 - *Routable* tasks are those that some teams solve and others do not: the only tasks where a router's choice changes the outcome.
 - Teams that ran fewer than 95% of a benchmark's tasks are left out, and then the tasks that a remaining team lacks (`--min-coverage`).
 - A team run several times on a task counts with its mean success. With one run per team and task, the tool warns that the headroom is an upper bound.
+
+## Scoring a router
+
+```bash
+python -m agent_cap.routing evaluate --table router_table.jsonl --choices knn.jsonl masrouter.jsonl
+```
+
+**`evaluate`** computes metrics 2 to 4 by looking up each choice in the table.
+A choice file has one JSON row per task:
+
+```json
+{"router": "knn", "setting": "0.5", "split": 0, "task_id": "t1", "team": "planner=a,executor=b", "router_cost_usd": 0.0001}
+```
+
+- Only `task_id` and `team` are required. `team` is a team label of the table, or `{"planner": "a", "executor": "b"}`. `benchmark` is needed when the table has several.
+- `setting` is one position of the router's cost knob. Gap closed uses the most accurate setting within the best fixed team's cost, cost to match the cheapest one that reaches its accuracy.
+- `split` is one train/test split. **The tasks with a choice are the test tasks**; the best fixed team and the random mix are chosen on the rest. A file with a choice for every task leaves none, and the report says that the fixed team was picked in hindsight.
+- `router_cost_usd` is the router's own cost for the task, added to the team's.
+
+For the example above, with the picks A, B, C, C:
+
+```
+bench / myrouter
+  4 test tasks, 1 split(s), 1 setting(s)
+                               accuracy  cost/task
+  best fixed team                 75.0%    $0.1000
+  random at the same cost         64.6%    $0.0625
+  router                          75.0%    $0.0625
+  per-task oracle                100.0%
+  gap closed: 0.0%
+  cost to match: 0.625x
+  picks: self-hosted executor 50.0%, hybrid 50.0%
+  model changed from the best fixed team: planner 0.0%, executor 50.0%
+  the router chose for every task, so the best fixed team is picked in hindsight on the test tasks
+```
+
+When the table has all four teams of a pair of models (weak and strong in each
+role), the report adds the bottleneck role from the Shapley values.
 
 ## Potential conclusions
 
