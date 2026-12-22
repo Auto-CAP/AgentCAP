@@ -539,3 +539,23 @@ def test_validation_warns_when_only_one_run_reports_cached_tokens():
     assert "the prefill speedup is wrong" in format_validation(validate([a], [b]))
     b["turn_stats"][-1]["cached_tokens"] = 50
     assert "warning" not in format_validation(validate([a], [b]))
+
+
+def test_engine_samples_survive_a_sampler_killed_mid_line(tmp_path, capsys):
+    from agent_cap.metrics.engine import load_samples
+    f = tmp_path / "engine_metrics.jsonl"
+    f.write_text('{"t_ms": 1}\n{"t_ms": 2}\n{"t_ms"')
+    assert load_samples(f) == [{"t_ms": 1}, {"t_ms": 2}] and "unreadable" in capsys.readouterr().err
+
+
+def test_an_interrupted_write_leaves_the_old_result(tmp_path):
+    from agent_cap.utils.records import write_atomic
+    f = tmp_path / "team_metrics.json"
+    write_atomic(f, ["old"])
+
+    def chunks():
+        yield "new"
+        raise RuntimeError("killed")
+    with pytest.raises(RuntimeError):
+        write_atomic(f, chunks())
+    assert f.read_text() == "old" and list(tmp_path.iterdir()) == [f]
