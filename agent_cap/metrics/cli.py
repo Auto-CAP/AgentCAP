@@ -43,6 +43,14 @@ def cmd_sample(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write(out: Path, data: dict, inputs: List[Path]) -> None:
+    """A result with the files it came from, written whole or not at all."""
+    from agent_cap.utils.records import provenance, sha256_files, write_atomic
+
+    source = {**provenance(), "inputs": [{"file": str(p), "sha256": sha256_files(p)} for p in inputs]}
+    write_atomic(out, [json.dumps({**data, "source": source}, indent=1)])
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     from agent_cap.metrics.team import compare, format_report, job_from_results
 
@@ -55,7 +63,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         cmp = compare(job, base)
     print(format_report(job, base, cmp))
     out = Path(args.out) if args.out else Path(args.results).parent / "team_metrics.json"
-    out.write_text(json.dumps({"job": job, "baseline": base, "vs_baseline": cmp}, indent=1), encoding="utf-8")
+    _write(out, {"job": job, "baseline": base, "vs_baseline": cmp},
+           [Path(args.results)] + ([Path(args.baseline)] if args.baseline else []))
     print(f"metrics: {out}")
     return 0
 
@@ -68,7 +77,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                  prefill=args.prefill_factor, decode=args.decode_factor)
     print(format_validation(v))
     out = Path(args.out) if args.out else Path(args.other).parent / "faster_gpu_validation.json"
-    out.write_text(json.dumps(v, indent=1), encoding="utf-8")
+    _write(out, v, [Path(args.results), Path(args.other)])
     print(f"validation: {out}")
     return 0
 
@@ -83,7 +92,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     out = Path(args.out)
     write_csv(rows, out)
     data_path = out.with_suffix(".json")
-    data_path.write_text(json.dumps({"rows": rows, "verdicts": verdicts}, indent=1), encoding="utf-8")
+    _write(data_path, {"rows": rows, "verdicts": verdicts}, [Path(r) for r in args.results])
     print(f"sweep: {out}, {data_path}")
     if args.plot:
         try:

@@ -75,4 +75,10 @@ def provenance() -> Dict[str, Optional[str]]:
     return {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "agentcap_commit": commit}
 
 
-__all__ = ["provenance", "read_jsonl", "sha256_files", "write_atomic"]
+def quantile(values: Iterable[float], q: float) -> Optional[float]:
+    """The value at rank ``q`` (0 to 1): 0.5 is the median, 0.95 what 1 in 20 exceeds."""
+    ranked = sorted(values)
+    return ranked[min(len(ranked) - 1, int(round(q * (len(ranked) - 1))))] if ranked else None
+
+
+__all__ = ["provenance", "quantile", "read_jsonl", "sha256_files", "write_atomic"]

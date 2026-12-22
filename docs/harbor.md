@@ -264,7 +264,8 @@ existing CLI. `--teas-model` overrides the model name in the TEAS files.
 
 ## Multi-agent metrics
 
-`--engine-metrics` samples the engine's `/metrics` during the run (every
+`--engine-metrics` samples the engine's `/metrics` (vLLM, or SGLang started with
+`--enable-metrics`) during the run (every
 `--engine-metrics-interval` seconds, from `--engine-metrics-url`, default
 `--base-url` without `/v1`) into `<export dir>/engine_metrics.jsonl`. The
 exporter also records each trial's agent execution times

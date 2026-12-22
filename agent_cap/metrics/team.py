@@ -27,12 +27,14 @@ sums over tasks, so long tasks weigh more, as they do on the hardware.
 from __future__ import annotations
 
 import json
+import sys
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from agent_cap.metrics.requests import merge, requests_of
+from agent_cap.utils.records import quantile, read_jsonl
 
 
 def _ratio(a: Optional[float], b: Optional[float], digits: int = 4) -> Optional[float]:
@@ -341,6 +343,32 @@ def _faster_gpu(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     return faster_gpu(rows)
 
 
+def response_times(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[float]]:
+    """Median and tail over model calls: time to first token, and decode time per token. A mean
+    hides the slow calls, and one slow call on the critical path delays the whole team."""
+    reqs = [r for row in rows for r in requests_of(row) if r["first"] is not None]
+    ttft = [(r["first"] - r["start"]) / 1000.0 for r in reqs]
+    tpot = [(r["end"] - r["first"]) / (r["output"] - 1) for r in reqs if r["output"] > 1]
+    return {f"{name}_p{q}": None if (v := quantile(vals, q / 100)) is None else round(v, 3)
+            for name, vals in (("ttft_s", ttft), ("decode_ms_per_token", tpot)) for q in (50, 95, 99)}
+
+
+def data_check(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """What the rows lack that the metrics need. Each gap changes a metric without failing."""
+    calls = [r for row in rows for r in requests_of(row)]
+    # an agent's second call repeats its first prompt: some of it is cached, if the engine says so
+    repeats = any(len(reqs) > len({r["role"] for r in reqs}) for reqs in map(requests_of, rows))
+    return {
+        "tasks": len(rows),
+        "cached_tokens_reported": any(r["cached"] for r in calls) if repeats else None,
+        "tasks_not_evaluated": sum(row.get("eval_passed") is None for row in rows),
+        "tasks_without_timed_calls": sum(not requests_of(row) for row in rows),
+        "calls": len(calls),
+        "calls_without_first_token": _ratio(sum(r["first"] is None for r in calls), len(calls)),
+        "calls_without_tool_names": _ratio(sum(r["tools"] is None for r in calls), len(calls)),
+    }
+
+
 def job_metrics(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -387,6 +415,7 @@ def job_metrics(
                 kv_role[role][key] += val
 
     n = len(rows)
+    check = data_check(rows)
     agent_wall_s = sum(b - a for a, b in merge(agent_spans)) / 1000.0 if agent_spans else None
     basis_s, basis = (agent_wall_s, "agent execution") if agent_wall_s else (wall_time_s, "job wall time")
     gpu_h = basis_s * gpus / 3600.0 if basis_s and gpus else None
@@ -399,7 +428,9 @@ def job_metrics(
     return {
         "tasks": n,
         "passed": passed,
-        "accuracy": _ratio(passed, n),
+        "accuracy": _ratio(passed, n - check["tasks_not_evaluated"]),
+        "data_check": check,
+        "response_times": response_times(rows),
         # 1. compute is idle
         "request_duty": _ratio(union_ms, e2e_ms),
         "engine_busy_fraction": engine.get("engine_busy_fraction"),
@@ -480,8 +511,27 @@ def compare(team: Mapping[str, Any], baseline: Mapping[str, Any]) -> Dict[str, A
 # Reading a results directory
 # --------------------------------------------------------------------------- #
 
+def _run_of(row: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """Which run of which task a row is about: the task, Harbor's trial, and when it started.
+    Two runs of a task differ in the last two, a run recorded twice in none."""
+    starts = [st.get("start_ms") for st in row.get("turn_stats") or [] if isinstance(st, dict) and st.get("start_ms")]
+    execution = (row.get("agentcard") or {}).get("agent_execution") or {}
+    return row.get("task_id"), row.get("harbor_trial"), execution.get("started_ms") or min(starts, default=None)
+
+
 def load_rows(results: Path) -> List[Dict[str, Any]]:
-    return [json.loads(line) for line in Path(results).read_text(encoding="utf-8").splitlines() if line.strip()]
+    """The rows of a results.jsonl, each run once (a file put together from several can hold
+    one twice; its last row counts). Says what it leaves out."""
+    read, damaged = read_jsonl(Path(results))
+    runs: Dict[Any, Dict[str, Any]] = {}
+    for i, row in enumerate(read):
+        run = _run_of(row)
+        runs[run if row.get("task_id") is not None and run[1:] != (None, None) else i] = row
+    if damaged:
+        print(f"{results}: skipped {len(damaged)} unreadable line(s), first {damaged[0]}", file=sys.stderr)
+    if len(runs) < len(read):
+        print(f"{results}: {len(read) - len(runs)} row(s) repeat a run already in the file, counted once", file=sys.stderr)
+    return list(runs.values())
 
 
 def wall_time_from_teas(results: Path) -> Optional[float]:
@@ -547,7 +597,9 @@ REPORT = [
     ("accuracy", "accuracy", "pct"),
     ("New question: faster GPU (docs/multi_agent.md)", None, ""),
     ("task speedup if the GPU were 2x faster", "faster_gpu.speedup_gpu_2x", "x"),
+    ("   the typical (median) task", "faster_gpu.speedup_gpu_2x_p50", "x"),
     ("   ceiling: no GPU can make the task faster", "faster_gpu.speedup_gpu_inf", "x"),
+    ("   the typical (median) task", "faster_gpu.speedup_gpu_inf_p50", "x"),
     ("   task speedup, prefill 2x faster", "faster_gpu.speedup_prefill_2x", "x"),
     ("   task speedup, decode 2x faster", "faster_gpu.speedup_decode_2x", "x"),
     ("GPU share of the critical path", "faster_gpu.gpu_share", "pct"),
@@ -570,7 +622,13 @@ REPORT = [
     ("   of which waiting on tools", "kv_waiting_tools_share", "pct"),
     ("   context recomputed after waits / task", "cache_reuse.recomputed_after_wait_per_task", "int"),
     ("   subagents' first prompt already cached", "multi_agent.subagent_first_prompt_cached", "pct"),
-    ("   agent time per task (s)", "agent_time_s_per_task", ""),
+    ("   task time, median (s)", "faster_gpu.task_s_p50", ""),
+    ("   task time, p95 (s)", "faster_gpu.task_s_p95", ""),
+    ("   time to first token, median (s)", "response_times.ttft_s_p50", ""),
+    ("   time to first token, p95 (s)", "response_times.ttft_s_p95", ""),
+    ("   decode per token, median (ms)", "response_times.decode_ms_per_token_p50", ""),
+    ("   decode per token, p95 (ms)", "response_times.decode_ms_per_token_p95", ""),
+    ("   agent time per task, mean (s)", "agent_time_s_per_task", ""),
     ("   tokens per task", "tokens_per_task", "int"),
     ("   GPU-hours per solved task", "gpu_hours_per_solved", ""),
     ("Engine (only with --engine-metrics)", None, ""),
@@ -579,6 +637,30 @@ REPORT = [
     ("   preemptions per task", "preemptions_per_task", ""),
     ("   prefix-cache hit rate (engine)", "engine_prefix_hit_rate", "pct"),
 ]
+
+
+def _problems(job: Mapping[str, Any]) -> List[str]:
+    """The gaps of ``data_check`` that are there, each with the metric it affects."""
+    c = job.get("data_check") or {}
+    shifted = (job.get("faster_gpu") or {}).get("tasks_clock_shifted")
+    out = []
+    if n := c.get("tasks_not_evaluated"):
+        out.append(f"{n} of {c['tasks']} tasks were not evaluated; accuracy is over the others")
+    if n := c.get("tasks_without_timed_calls"):
+        out.append(f"{n} of {c['tasks']} tasks have no timed model calls; the faster-GPU and multi-agent metrics leave them out")
+    if share := c.get("calls_without_first_token"):
+        out.append(f"{share:.0%} of the calls have no first-token time and count as decode; run with --meter for the "
+                   "prefill/decode split")
+    if share := c.get("calls_without_tool_names"):
+        out.append(f"{share:.0%} of the calls have no tool names; who waits on whom is estimated from overlaps. "
+                   "Re-export the job with python -m agent_cap.harbor export")
+    if c.get("cached_tokens_reported") is False:
+        out.append("no call reports cached tokens, so whole prompts count as computed: metric 4, the coordination share, "
+                   "and cache hits are off. Serve with --enable-prompt-tokens-details (vLLM) or --enable-cache-report (SGLang)")
+    if shifted:
+        out.append(f"{shifted} of {c.get('tasks')} tasks have model calls outside the agent's run: two clocks are apart. "
+                   "The run was moved to contain them")
+    return out
 
 
 def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = None,
@@ -625,8 +707,10 @@ def format_report(job: Mapping[str, Any], base: Optional[Mapping[str, Any]] = No
             v = cmp.get(key)
             parts.append(f"{label} {v:+.0%}" if v is not None else f"{label} -")
         lines.append("this job vs baseline: " + "; ".join(parts))
+    for name, d in cols:
+        lines += [f"check, {name}: {problem}" for problem in _problems(d)]
     return "\n".join(lines)
 
 
-__all__ = ["agent_interval_ms", "cache_reuse", "compare", "multi_agent", "demand_curve", "format_report", "job_from_results", "job_metrics",
-           "kv_demand", "kv_holds", "load_rows", "task_metrics"]
+__all__ = ["agent_interval_ms", "cache_reuse", "compare", "multi_agent", "data_check", "demand_curve", "format_report", "job_from_results", "job_metrics",
+           "kv_demand", "kv_holds", "load_rows", "response_times", "task_metrics"]

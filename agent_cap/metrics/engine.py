@@ -1,6 +1,7 @@
-"""Sample a vLLM engine's /metrics during a run; summarise memory pressure and compute use.
+"""Sample a vLLM or SGLang engine's /metrics during a run; summarise memory pressure and compute use.
 
-vLLM exposes Prometheus metrics at ``<engine>/metrics``. The ones read here:
+Both expose Prometheus metrics at ``<engine>/metrics``; SGLang only when started
+with ``--enable-metrics``. The ones read from vLLM:
 
 =====================================  =========================================================
 ``vllm:kv_cache_usage_perc``           fraction of KV-cache blocks held by running requests (0-1)
@@ -13,6 +14,19 @@ vLLM exposes Prometheus metrics at ``<engine>/metrics``. The ones read here:
 ``vllm:estimated_flops_per_gpu``       FLOPs per GPU, with ``--enable-mfu-metrics``
 ``vllm:estimated_read_bytes_per_gpu``  memory reads per GPU, with ``--enable-mfu-metrics``
 ``vllm:cache_config_info``             labels ``num_gpu_blocks`` and ``block_size``: KV capacity
+=====================================  =========================================================
+
+And from SGLang (names of v1.0.0):
+
+=====================================  =========================================================
+``sglang:token_usage``                 fraction of the KV pool held by running requests (0-1)
+``sglang:num_running/queue_reqs``      requests in the batch / queued
+``sglang:num_retracted_requests``      requests taken out of the batch for lack of KV memory
+``sglang:prompt_tokens``               prompt tokens of finished requests
+``sglang:cached_tokens``               of which found in the prefix cache, by ``cache_source``
+``sglang:generation_tokens``           tokens generated
+``sglang:estimated_*_per_gpu``         as in vLLM, with ``--enable-mfu-metrics``
+``sglang:max_total_num_tokens``        KV capacity
 =====================================  =========================================================
 
 Older vLLM names (``gpu_cache_usage_perc``, ``gpu_prefix_cache_*``) are read too.
@@ -31,7 +45,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-from agent_cap.utils.records import read_jsonl
+from agent_cap.utils.records import quantile, read_jsonl
 
 def engine_root(url: str) -> str:
     """http://host:30000/v1 -> http://host:30000 (/metrics is at the root)."""
@@ -39,20 +53,22 @@ def engine_root(url: str) -> str:
     return url[: -len("/v1")] if url.endswith("/v1") else url
 
 
-# field -> candidate metric names (first present wins); gauges ending in _perc are averaged over series
+# field -> candidate metric names (first present wins)
 FIELDS = {
-    "kv_usage": ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"),
-    "running": ("vllm:num_requests_running",),
-    "waiting": ("vllm:num_requests_waiting",),
-    "preemptions": ("vllm:num_preemptions_total", "vllm:num_preemptions"),
-    "prefix_queries": ("vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries_total"),
-    "prefix_hits": ("vllm:prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits_total"),
-    "prompt_tokens": ("vllm:prompt_tokens_total",),
-    "prompt_tokens_cached": ("vllm:prompt_tokens_cached_total",),
-    "generation_tokens": ("vllm:generation_tokens_total",),
-    "flops_per_gpu": ("vllm:estimated_flops_per_gpu_total",),
-    "read_bytes_per_gpu": ("vllm:estimated_read_bytes_per_gpu_total",),
+    "kv_usage": ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage"),
+    "running": ("vllm:num_requests_running", "sglang:num_running_reqs"),
+    "waiting": ("vllm:num_requests_waiting", "sglang:num_queue_reqs"),
+    "preemptions": ("vllm:num_preemptions_total", "vllm:num_preemptions", "sglang:num_retracted_requests_total"),
+    "prefix_queries": ("vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries_total",
+                       "sglang:prompt_tokens_total"),
+    "prefix_hits": ("vllm:prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits_total", "sglang:cached_tokens_total"),
+    "prompt_tokens": ("vllm:prompt_tokens_total", "sglang:prompt_tokens_total"),
+    "prompt_tokens_cached": ("vllm:prompt_tokens_cached_total", "sglang:cached_tokens_total"),
+    "generation_tokens": ("vllm:generation_tokens_total", "sglang:generation_tokens_total"),
+    "flops_per_gpu": ("vllm:estimated_flops_per_gpu_total", "sglang:estimated_flops_per_gpu_total"),
+    "read_bytes_per_gpu": ("vllm:estimated_read_bytes_per_gpu_total", "sglang:estimated_read_bytes_per_gpu_total"),
 }
+AVERAGED = ("kv_usage",)  # fractions: averaged over the engine's series, everything else is summed
 COUNTERS = ("preemptions", "prefix_queries", "prefix_hits", "prompt_tokens", "prompt_tokens_cached",
             "generation_tokens", "flops_per_gpu", "read_bytes_per_gpu")
 _LINE = re.compile(r'^([A-Za-z_:][A-Za-z0-9_:]*)(\{([^}]*)\})?\s+(\S+)')
@@ -78,7 +94,7 @@ def parse_prometheus(text: str) -> Dict[str, List[tuple]]:
 
 
 def snapshot(text: str, t_ms: float) -> Dict[str, Any]:
-    """One sample: the FIELDS summed over series (averaged for *_perc gauges), plus KV capacity."""
+    """One sample: the FIELDS over the engine's series, plus KV capacity."""
     metrics = parse_prometheus(text)
     row: Dict[str, Any] = {"t_ms": round(t_ms, 1)}
     for field, names in FIELDS.items():
@@ -87,7 +103,7 @@ def snapshot(text: str, t_ms: float) -> Dict[str, Any]:
             if series:
                 values = [v for _, v in series if not math.isnan(v)]
                 if values:
-                    row[field] = sum(values) / len(values) if name.endswith("_perc") else sum(values)
+                    row[field] = sum(values) / len(values) if field in AVERAGED else sum(values)
                 break
     for labels, _ in metrics.get("vllm:cache_config_info", []):
         try:
@@ -95,6 +111,8 @@ def snapshot(text: str, t_ms: float) -> Dict[str, Any]:
             break
         except (KeyError, ValueError):
             continue
+    if capacity := metrics.get("sglang:max_total_num_tokens"):
+        row["kv_capacity_tokens"] = int(sum(v for _, v in capacity))
     return row
 
 
@@ -130,8 +148,11 @@ class EngineSampler:
                     f.write(json.dumps(snapshot(text, time.time() * 1000.0)) + "\n")
                     f.flush()
                     self.samples += 1
-                except Exception:
+                except Exception as e:
                     self.errors += 1
+                    if self.errors == 1:  # say it while the run can still be fixed
+                        print(f"engine metrics: {self.url}: {e} (SGLang serves /metrics only with --enable-metrics)",
+                              file=sys.stderr)
                 self._stop.wait(self.interval_s)
 
 
@@ -147,17 +168,12 @@ def load_samples(path: Path) -> List[Dict[str, Any]]:
 
 def _delta(samples: List[Mapping[str, Any]], key: str) -> Optional[float]:
     vals = [s[key] for s in samples if key in s]
+    if vals and key not in samples[0]:
+        vals.insert(0, 0.0)  # a counter's series appears with its first event, e.g. the first cache hit
     if len(vals) < 2:
         return None
     # counters only go up; a restart resets them, so add the increases
     return sum(max(0.0, b - a) for a, b in zip(vals, vals[1:]))
-
-
-def _quantile(vals: List[float], q: float) -> Optional[float]:
-    if not vals:
-        return None
-    vals = sorted(vals)
-    return vals[min(len(vals) - 1, int(round(q * (len(vals) - 1))))]
 
 
 def summarize(
@@ -183,7 +199,7 @@ def summarize(
         "span_s": round(span_s, 1),
         "kv_capacity_tokens": next((s["kv_capacity_tokens"] for s in samples if "kv_capacity_tokens" in s), None),
         "kv_usage_mean": round(sum(kv) / len(kv), 4) if kv else None,
-        "kv_usage_p95": _quantile(kv, 0.95),
+        "kv_usage_p95": quantile(kv, 0.95),
         "kv_full_fraction": round(sum(v >= full_threshold for v in kv) / len(kv), 4) if kv else None,
         "running_mean": round(sum(float(s.get("running") or 0) for s in samples) / len(samples), 2),
         "waiting_mean": round(sum(float(s.get("waiting") or 0) for s in samples) / len(samples), 2),

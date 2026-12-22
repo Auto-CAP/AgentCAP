@@ -396,3 +396,146 @@ def test_validate_reports_the_error_of_the_documented_example():
     v = validate([a], [b])
     assert v["speedup_predicted"] == 1.429 and v["speedup_measured"] == 1.389
     assert v["error"] == pytest.approx(0.029, abs=0.001)
+
+
+# --------------------------------------------------------------------------- #
+# Typical tasks and tails, and data that would change a metric without failing
+# --------------------------------------------------------------------------- #
+
+def _example(task_id="t", shift_s=0.0):
+    row = _team_row([("lead", 0, 1, ["spawn_teammate", "wait_agent"]),
+                     ("teammate-1", 1, 3, ["bash"]), ("teammate-2", 2, 4, ["bash"]),
+                     ("teammate-1", 6, 8, []), ("teammate-2", 7, 9, []), ("lead", 9, 10, [])], 10)
+    row["task_id"] = task_id
+    for key in ("started_ms", "finished_ms"):
+        row["agentcard"]["agent_execution"][key] += shift_s * 1000
+    return row
+
+
+def test_one_long_task_does_not_speak_for_the_typical_one():
+    """Nine tasks spend 20% on the GPU, one long task 90%: the sums follow the long one."""
+    from agent_cap.metrics.critical_path import faster_gpu
+    short = _team_row([("lead", 0, 1, ["bash"]), ("lead", 9, 10, [])], 10)
+    fg = faster_gpu([short] * 9 + [_team_row([("lead", 0, 900, [])], 1000)])
+    assert fg["speedup_gpu_2x"] == 1.73 and fg["speedup_gpu_2x_p50"] == 1.11
+    assert fg["task_s_p50"] == 10.0 and fg["task_s_p95"] == 1000.0
+
+
+@pytest.mark.parametrize("shift_s", [3.0, -3.0])
+def test_clocks_apart_do_not_change_the_critical_path(shift_s):
+    from agent_cap.metrics.critical_path import critical_path, faster_gpu
+    straight, shifted = critical_path(_example()), critical_path(_example(shift_s=shift_s))
+    assert shifted["clock_shift_ms"] == -shift_s * 1000 and straight["clock_shift_ms"] == 0
+    assert {**shifted, "clock_shift_ms": 0} == straight
+    assert faster_gpu([_example(), _example(shift_s=shift_s)])["tasks_clock_shifted"] == 1
+
+
+def test_validation_shows_errors_that_cancel_in_the_sum():
+    """The prediction is 10/7 for both tasks. One ran in 5 s and one in 9 s on GPU B: right on the sum."""
+    from agent_cap.metrics.critical_path import format_validation, validate
+    b1, b2 = _example("t1"), _example("t2")
+    for row, end_s in ((b1, 5), (b2, 9)):
+        row["turn_stats"] = [dict(row["turn_stats"][0], latency_s=2.0)]
+        row["agentcard"]["agent_execution"]["finished_ms"] = row["agentcard"]["agent_execution"]["started_ms"] + end_s * 1000
+    v = validate([_example("t1"), _example("t2"), _example("only-a")], [b1, b2], prefill=2.0, decode=2.0)
+    assert v["error"] == pytest.approx(0.0, abs=0.001)
+    assert v["task_error_p50"] == pytest.approx(9 / 7 - 1, abs=0.001)
+    assert (v["tasks"], v["tasks_only_a"], v["tasks_only_b"]) == (2, 1, 0)
+    assert "1 tasks run only on this GPU" in format_validation(v)
+
+
+def test_validation_warns_when_the_model_differs():
+    from agent_cap.metrics.critical_path import format_validation, validate
+    a, b = _example(), _example()
+    for row, model in ((a, "m1"), (b, "m2")):
+        for st in row["turn_stats"]:
+            st["model"] = model
+    assert "different models (m1 / m2)" in format_validation(validate([a], [b]))
+
+
+def test_a_run_recorded_twice_counts_once_but_repeats_count(tmp_path, capsys):
+    from agent_cap.metrics.team import load_rows
+    first, again = _example(), _example()
+    again["eval_passed"] = False                       # the same run, evaluated again: the last row counts
+    repeat = _example()
+    for st in repeat["turn_stats"]:                    # another run of the task, an hour later
+        st["start_ms"] += 3_600_000
+    for key in ("started_ms", "finished_ms"):
+        repeat["agentcard"]["agent_execution"][key] += 3_600_000
+    f = tmp_path / "results.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in (first, again, repeat)) + json.dumps(first)[:50])
+    rows = load_rows(f)
+    assert [r["eval_passed"] for r in rows] == [False, True]
+    err = capsys.readouterr().err
+    assert "1 row(s) repeat a run" in err and "1 unreadable line(s), first 4" in err
+
+
+def test_report_names_the_gaps_in_the_data():
+    from agent_cap.metrics.team import format_report, job_metrics
+    good = _example()
+    text = format_report(job_metrics([good], gpus=1))
+    assert text.count("check,") == 1 and "--enable-cache-report (SGLang)" in text
+    good["turn_stats"][-1]["cached_tokens"] = 50
+    assert "check," not in format_report(job_metrics([good], gpus=1))
+    gaps = _example("gaps")
+    for st in gaps["turn_stats"]:
+        st["ttft_s"] = 0
+        del st["tool_names"]
+    empty = {"task_id": "empty", "eval_passed": None, "turn_stats": []}
+    job = job_metrics([_example(shift_s=5), gaps, empty], gpus=1)
+    assert job["accuracy"] == 1.0  # 2 of the 2 evaluated
+    text = format_report(job)
+    for expected in ("1 of 3 tasks were not evaluated", "1 of 3 tasks have no timed model calls",
+                     "50% of the calls have no first-token time", "50% of the calls have no tool names",
+                     "two clocks are apart"):
+        assert expected in text
+
+
+def test_response_times_show_the_tail():
+    from agent_cap.metrics.team import response_times
+    calls = [{"role": "a", "start_ms": 1e12 + i * 1e5, "latency_s": ttft + 1.0, "ttft_s": ttft, "input_tokens": 10,
+              "output_tokens": 101} for i, ttft in enumerate([0.1] * 94 + [5.0] * 6)]
+    rt = response_times([{"turn_stats": calls}])
+    assert rt["ttft_s_p50"] == 0.1 and rt["ttft_s_p95"] == 5.0
+    assert rt["decode_ms_per_token_p50"] == pytest.approx(10.0)
+
+
+def test_report_records_its_inputs(tmp_path):
+    f = tmp_path / "results.jsonl"
+    f.write_text(json.dumps(_example()) + "\n")
+    assert metrics_main(["report", "--results", str(f), "--gpus", "1"]) == 0
+    source = json.loads((tmp_path / "team_metrics.json").read_text())["source"]
+    assert source["inputs"][0]["file"] == str(f) and len(source["inputs"][0]["sha256"]) == 64
+
+
+SGLANG_METRICS = """# TYPE sglang:token_usage gauge
+sglang:token_usage{{engine_type="unified",model_name="m",tp_rank="0"}} {usage}
+sglang:num_running_reqs{{tp_rank="0"}} 3.0
+sglang:num_queue_reqs{{tp_rank="0"}} 1.0
+sglang:max_total_num_tokens{{tp_rank="0"}} 400000.0
+sglang:prompt_tokens_total{{is_streaming="true"}} {prompt}
+sglang:generation_tokens_total{{is_streaming="true"}} {gen}
+"""
+
+
+def test_sglang_engine_metrics():
+    """SGLang's names; its cache counter has no series until the first hit, and one per cache source."""
+    from agent_cap.metrics.engine import snapshot, summarize
+    first = snapshot(SGLANG_METRICS.format(usage=0.5, prompt=1000, gen=10), 0.0)
+    assert (first["kv_usage"], first["running"], first["waiting"], first["kv_capacity_tokens"]) == (0.5, 3.0, 1.0, 400000)
+    second = snapshot(SGLANG_METRICS.format(usage=0.9, prompt=5000, gen=210)
+                      + 'sglang:cached_tokens_total{cache_source="device"} 2500\n'
+                      + 'sglang:cached_tokens_total{cache_source="host"} 500\n'
+                      + "sglang:num_retracted_requests_total 2\n", 10_000.0)
+    s = summarize([first, second])
+    assert s["prefix_hit_rate"] == 0.75 and s["prefill_tokens_computed"] == 1000 and s["preemptions"] == 2
+    assert s["generation_tokens"] == 200 and s["kv_usage_p95"] == 0.9 and s["engine_busy_fraction"] == 1.0
+
+
+def test_validation_warns_when_only_one_run_reports_cached_tokens():
+    from agent_cap.metrics.critical_path import format_validation, validate
+    a, b = _example(), _example()
+    a["turn_stats"][-1]["cached_tokens"] = 50
+    assert "the prefill speedup is wrong" in format_validation(validate([a], [b]))
+    b["turn_stats"][-1]["cached_tokens"] = 50
+    assert "warning" not in format_validation(validate([a], [b]))

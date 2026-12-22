@@ -9,7 +9,7 @@ Every Harbor benchmark run exported by AgentCAP (`python -m agent_cap.harbor run
 | `metrics_<dataset>_<ts>.json` | Job | TEASBench aggregate summary: latency/throughput (`performance`), tokens/requests/tools (`agentic`), pass-all accuracy (`quality`), and hardware metadata |
 | `results.jsonl` | Task | One JSON row per task: grading rewards, E2E latency, total and per-role token usage, per-request `turn_stats`, team spawn counts, agent execution times, and, when kernel-profiled, `agentcard.kernels` ([appendix](#appendix-gpu-kernel-level-profiling-deferred)) |
 | `detailed-results_<dataset>_<ts>.jsonl` | Request | One JSON row per LLM request for TEASBench cost/latency analysis (prefill, decode, TPOT, throughput, tokens, tool calls) |
-| `engine_metrics.jsonl` | Run | vLLM `/metrics` samples taken during the run (`--engine-metrics`, or `python -m agent_cap.metrics sample`): KV-cache usage, running/waiting requests, preemptions, prefix-cache hits, FLOPs ([§5](#5-multi-agent-metrics)) |
+| `engine_metrics.jsonl` | Run | vLLM or SGLang `/metrics` samples taken during the run (`--engine-metrics`, or `python -m agent_cap.metrics sample`): KV-cache usage, running/waiting requests, preemptions, prefix-cache hits, FLOPs ([§5](#5-multi-agent-metrics)) |
 | `subagents.json`, `subagents.png`, `timeline_<trial>.png` | Job | How each agent of a task uses the GPU: calls, waits on tools and on other agents, estimated GPU time, tokens, KV ([§5](#5-multi-agent-metrics)) |
 | `team_metrics.json` | Job | Multi-agent metrics (`python -m agent_cap.metrics report`): compute use, memory pressure, KV demand per task and per agent (in calls, waiting on tools, waiting on other agents), GPU-hours per solved task, optionally against the single agent ([§5](#5-multi-agent-metrics)) |
 | `sweep-<stamp>.csv`, `.json`, `.png` | Sweep | One row per configuration and concurrency; saturation point and verdict per configuration; the figure (`scripts/sweep_concurrency.sh`, [§5](#5-multi-agent-metrics)) |
@@ -193,7 +193,9 @@ TASK_NAMES=<16 tasks> CONCURRENCIES="1 2 4 8 16" bash scripts/sweep_concurrency.
 ```
 
 **Engine flags.** Start vLLM with `--enable-prompt-tokens-details` (cached
-tokens) and, where the version has it, `--enable-mfu-metrics` (FLOPs).
+tokens), or SGLang with `--enable-cache-report` (cached tokens) and
+`--enable-metrics` (`/metrics`, off by default). `--enable-mfu-metrics` adds
+FLOPs in both, where the version has it.
 `PEAK_TFLOPS` is the GPU's dense peak at the GEMM precision: H100 SXM 1979 for
 FP8, 989 for BF16.
 
@@ -266,13 +268,15 @@ Either outcome is worth reporting.
 | GPU share of the critical path | ratio | Model-call time on the critical path ÷ task time (Harbor's agent execution), summed over tasks; split into prefill (start to first token, including queueing in the engine) and decode (first token to end). Calls without a first-token time count as decode. The rest is tools, hand-offs between agents, and start-up and wrap-up | `results.jsonl` |
 | Task speedup with a faster GPU | ratio | Task time ÷ task time in a replay where each call's prefill and decode are k times shorter and tools, hand-offs, start-up and wrap-up are unchanged, keeping who waits on whom (the critical path may change). Reported for the whole call 2× faster, with model calls taking no time (the ceiling: the most any faster GPU can give), and for prefill only or decode only 2× faster; sums over tasks. Assumes calls run no slower in the replay than in the trace | `results.jsonl` |
 | Faster-GPU validation | ratio | Same tasks on GPU A and GPU B (matched by task id; repeated runs of a task averaged). Call speed-up: prefill seconds per uncached prompt token and decode seconds per output token on A ÷ on B. Predicted task speedup: A's task time ÷ A's tasks replayed with that call speed-up (or one given with `--prefill-factor`, `--decode-factor`). Measured: A's task time ÷ B's. Error: predicted ÷ measured − 1 (`python -m agent_cap.metrics validate`) | two `results.jsonl` |
+| Typical task (median) | as the metric | The median over tasks of a task's own speedup or error. The other values are ratios of sums, in which long tasks weigh more: right for what the machine does, not for what one user sees | `results.jsonl` |
+| Task time, time to first token, decode per token: median and p95 | s, s, ms | Over tasks, and over model calls with a first-token time. The p95 is what 1 in 20 exceeds; one slow call on the critical path delays the whole team | `results.jsonl` |
 | Request duty (GAR) | ratio | Share of a task's duration with at least one of its model requests in flight (`requests_s / e2e_latency_s`, summed over tasks). An upper bound on how busy the GPU is for the task | `results.jsonl` |
 | Engine busy fraction | ratio | Share of engine samples with at least one request running | `engine_metrics.jsonl` |
-| MFU | ratio | Achieved FLOPs per GPU per second (`vllm:estimated_flops_per_gpu`) divided by the GPU's peak (`--peak-tflops`) | `engine_metrics.jsonl` |
-| KV-cache usage, mean and p95 | ratio | `vllm:kv_cache_usage_perc` over samples with a request running: the share of KV blocks held by running requests. Cached prefixes of waiting agents are evictable and do not count | `engine_metrics.jsonl` |
+| MFU | ratio | Achieved FLOPs per GPU per second (`estimated_flops_per_gpu`, vLLM and SGLang) divided by the GPU's peak (`--peak-tflops`) | `engine_metrics.jsonl` |
+| KV-cache usage, mean and p95 | ratio | `vllm:kv_cache_usage_perc` or `sglang:token_usage` over samples with a request running: the share of KV blocks held by running requests. Cached prefixes of waiting agents are evictable and do not count | `engine_metrics.jsonl` |
 | Time with KV cache ≥ 95% full | ratio | Share of those samples with usage ≥ 0.95 | `engine_metrics.jsonl` |
-| Preemptions per task | count | Increase of `vllm:num_preemptions` over the run, divided by tasks: requests pushed out of the batch for lack of KV memory | `engine_metrics.jsonl` |
-| Prefix-cache hit rate (engine) | ratio | Increase of `vllm:prefix_cache_hits` over that of `vllm:prefix_cache_queries`, in tokens | `engine_metrics.jsonl` |
+| Preemptions per task | count | Increase of `vllm:num_preemptions` or `sglang:num_retracted_requests` over the run, divided by tasks: requests pushed out of the batch for lack of KV memory | `engine_metrics.jsonl` |
+| Prefix-cache hit rate (engine) | ratio | Increase of `vllm:prefix_cache_hits` over that of `vllm:prefix_cache_queries`; for SGLang, `sglang:cached_tokens` over `sglang:prompt_tokens`; in tokens | `engine_metrics.jsonl` |
 | Recomputed prefill per solved task | tokens | Prompt tokens processed minus those served from cache, divided by solved tasks: context the engine computed again | `engine_metrics.jsonl` |
 | KV demand per task | token-s (GB-s with `--kv-bytes-per-token`) | For each agent (role) of the task: its context after a request (input + output tokens) times the time until its next request starts; for its last request, the request's own duration. Summed over agents. This is what the task needs kept to avoid recomputation, not what vLLM allocated | `results.jsonl` |
 | KV demand held while waiting on tools | ratio | The part of KV demand between a request's end and the agent's next request, after the request called a tool other than a coordination tool | `results.jsonl` |

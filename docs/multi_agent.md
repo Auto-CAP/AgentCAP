@@ -74,6 +74,11 @@ Harbor, from start-up to wrap-up.
 
 Example: 10 s ÷ 7.2 s = **1.39×**.
 
+A few long tasks can decide a sum, so the commands also print the **typical
+task**: the median of the speedups of single tasks. For example, when nine 10 s
+tasks spend 20% of their time on the GPU and one 1,000 s task 90%, a GPU twice
+as fast makes the sum 1.73× faster, but the typical task only 1.11×.
+
 #### 2. Call speedup, for prefill and for decode
 
 - Prefill: time to the first token ÷ the prompt tokens not already cached,
@@ -114,7 +119,9 @@ start-up and wrap-up keep their times, and who waits on whom stays the same;
 the critical path can move to another chain.
 
 - Predicted speedup = task time on GPU A ÷ task time in the replay.
-- Error = predicted speedup ÷ measured speedup (metric 1) − 1.
+- Error = predicted speedup ÷ measured speedup (metric 1) − 1. On a sum, tasks
+  predicted too fast and too slow cancel out, so the typical size of the error
+  of one task (the median) is printed next to it.
 
 Example: the replay takes 7 s, so the predicted speedup is **1.43×**, against
 1.39× measured: an error of **+2.9%**. The real GPU B lost 0.2 s the replay
@@ -126,8 +133,10 @@ prefill time includes any time a call queued in the engine. Exact definitions:
 
 ### How to run it
 
-1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks,
-   same model and settings.
+1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks, same
+   model, and **the same engine settings**. A different batch limit, prefill
+   chunk size, context length or CUDA graph setting changes the speed of the
+   calls too, and would be counted as the GPU's.
 2. Compare the two runs:
 
    ```bash
@@ -310,8 +319,10 @@ agents' KV caches, and run more tasks rather than more teammates [3] [7].
 
 ## How we measure
 
-1. Serve the model with vLLM and `--enable-prompt-tokens-details`, so responses
-   report cached tokens (the `k8s/serve_*.yaml` configs set it).
+1. Serve the model so that responses report cached tokens: vLLM with
+   `--enable-prompt-tokens-details` (the vLLM configs in `k8s/` set it), SGLang
+   with `--enable-cache-report`. Both are off by default; without them the
+   coordination share counts whole prompts as computed.
 2. Run the team through Harbor with `--meter`, which times every model call,
    including its first token:
 
@@ -336,6 +347,11 @@ first; exact definitions are in
 [metrics.md §5](metrics.md#5-multi-agent-metrics). They use the tools each
 call made; DSH runs made before tool names were recorded need a re-export with
 `python -m agent_cap.harbor export`.
+
+At the end, `report` lists what the data lacks and which metric that affects:
+tasks not evaluated or without timed calls, calls without a first-token time or
+tool names, cached tokens never reported, and clocks that disagree. Read these
+lines before the numbers.
 
 ## References
 
