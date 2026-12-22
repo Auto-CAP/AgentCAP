@@ -141,16 +141,26 @@ task and team: outcome, cost, tokens per role, latency, task text.
   my-local-model: {input: 0.10, output: 0.46, cached_input: 0, self_hosted: true}
   ```
 
+- The same model behind an API and self-hosted are two teams: `executor=m` and `executor=m@self-hosted`. A price entry `m@self-hosted` prices the second one.
 - It lists the models that have no price and the rows that have no outcome, cost or task text.
 - `--runs NAME=PATH` names the benchmark of the runs under a path, and `--task-text` supplies task texts, for runs that do not record them.
 - To price the same runs another way (all API, all self-hosted), export again with another price file.
+
+The run directories are only read. The table is derived from them and can be
+rebuilt at any time, so `export` guards against what would change results
+without anyone noticing:
+
+- A run found twice (overlapping paths, a copied directory) counts once. Otherwise it would pass for a repeated run.
+- A task whose requests do not add up to its recorded token totals gets no cost instead of a wrong one. Unreadable lines are listed with file and line number.
+- `router_table.manifest.json` records each run's path, digest, accuracy and cost, the prices used, the commit, and everything left out. **Compare its per-run accuracy with the paper's tables before using the table.**
+- `headroom.json` and `router_eval.json` name the digest of the table they came from. Both commands warn when the table no longer matches its manifest.
 
 **`headroom`** prints, per benchmark, what step 2 needs. For the example above:
 
 ```
 bench: 4 tasks, 3 teams, 1 run(s) per team and task
   tasks no team solves / every team solves / routable: 0.0% / 25.0% / 75.0%
-  best fixed team, chosen and scored on all tasks: planner=p,executor=c (picked 1/1)
+  best fixed team, chosen and scored on all tasks: planner=p,executor=c@self-hosted (picked 1/1)
   best single model                  -
   mean over teams                58.3%
   best fixed team                75.0%
@@ -161,7 +171,7 @@ bench: 4 tasks, 3 teams, 1 run(s) per team and task
 
 - By default the fixed team is chosen on half of the tasks and scored on the other half, over 5 random splits (`--splits`, `--train-fraction`); `--splits 0` chooses and scores on all tasks, as in the example.
 - *Routable* tasks are those that some teams solve and others do not: the only tasks where a router's choice changes the outcome.
-- Teams that ran fewer than 95% of a benchmark's tasks are left out, and then the tasks that a remaining team lacks (`--min-coverage`).
+- Teams that ran fewer than 95% of a benchmark's tasks are left out, and then the tasks that a remaining team lacks or whose cost is unknown (`--min-coverage`). When more than 5% of the tasks have no cost, they are kept and the cost is reported as unknown.
 - A team run several times on a task counts with its mean success. With one run per team and task, the tool warns that the headroom is an upper bound.
 
 ## Scoring a router
@@ -177,7 +187,7 @@ A choice file has one JSON row per task:
 {"router": "knn", "setting": "0.5", "split": 0, "task_id": "t1", "team": "planner=a,executor=b", "router_cost_usd": 0.0001}
 ```
 
-- Only `task_id` and `team` are required. `team` is a team label of the table, or `{"planner": "a", "executor": "b"}`. `benchmark` is needed when the table has several.
+- Only `task_id` and `team` are required. `team` is a team label of the table, or `{"planner": "a", "executor": "b"}`; `@self-hosted` may be left out where only one deployment was run. `benchmark` is needed when the table has several.
 - `setting` is one position of the router's cost knob. Gap closed uses the most accurate setting within the best fixed team's cost, cost to match the cheapest one that reaches its accuracy.
 - `split` is one train/test split. **The tasks with a choice are the test tasks**; the best fixed team and the random mix are chosen on the rest. A file with a choice for every task leaves none, and the report says that the fixed team was picked in hindsight.
 - `router_cost_usd` is the router's own cost for the task, added to the team's.
@@ -195,7 +205,7 @@ bench / myrouter
   gap closed: 0.0%
   cost to match: 0.625x
   picks: self-hosted executor 50.0%, hybrid 50.0%
-  model changed from the best fixed team: planner 0.0%, executor 50.0%
+  changed from the best fixed team: planner 0.0%, executor 50.0%
   the router chose for every task, so the best fixed team is picked in hindsight on the test tasks
 ```
 

@@ -24,11 +24,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
+
+from agent_cap.utils.records import read_jsonl
 
 def engine_root(url: str) -> str:
     """http://host:30000/v1 -> http://host:30000 (/metrics is at the root)."""
@@ -136,7 +139,10 @@ def load_samples(path: Path) -> List[Dict[str, Any]]:
     path = Path(path)
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows, damaged = read_jsonl(path)
+    if damaged:  # a sampler killed mid-line; one sample less does not change a time average
+        print(f"{path}: skipped {len(damaged)} unreadable line(s), first {damaged[0]}", file=sys.stderr)
+    return rows
 
 
 def _delta(samples: List[Mapping[str, Any]], key: str) -> Optional[float]:

@@ -48,6 +48,8 @@ def build_matrix(rows: Sequence[Mapping[str, Any]], min_coverage: float = 0.95) 
     Rows without an outcome are left out. Teams that ran fewer than
     ``min_coverage`` of the benchmark's tasks are dropped, then the tasks that
     any remaining team lacks, so that every kept team has every kept task.
+    Tasks where some cost is unknown are dropped too while they are as few, so
+    that one damaged record does not make every cost of the benchmark unknown.
     """
     runs: Dict[str, Dict[str, List[Tuple[float, Optional[float]]]]] = defaultdict(lambda: defaultdict(list))
     same_model: Dict[str, bool] = {}
@@ -73,6 +75,12 @@ def build_matrix(rows: Sequence[Mapping[str, Any]], min_coverage: float = 0.95) 
             costs = [c for _, c in obs if c is not None]
             cells[task][team] = (sum(s for s, _ in obs) / len(obs),
                                  sum(costs) / len(costs) if len(costs) == len(obs) else None)
+    uncosted = {t for t in tasks if any(cost is None for _, cost in cells[t].values())}
+    if len(uncosted) <= (1 - min_coverage) * len(tasks) + 1e-9:
+        tasks = [t for t in tasks if t not in uncosted]
+        n_runs -= sum(len(runs[t][team]) for t in uncosted for team in teams)
+        for t in uncosted:
+            del cells[t]
     return {
         "tasks": tasks, "teams": teams, "cells": cells, "same_model": same_model,
         "teams_dropped": sorted(set(all_teams) - set(teams)),
@@ -210,7 +218,7 @@ def format_headroom(result: Mapping[str, Mapping[str, Any]]) -> str:
                      + (f", {h['runs_per_cell']:g} run(s) per team and task" if h.get("runs_per_cell") else ""))
         if h.get("teams_dropped") or h.get("tasks_dropped"):
             lines.append(f"  left out: {len(h['teams_dropped'])} teams that ran too few tasks, "
-                         f"{h['tasks_dropped']} tasks that a kept team lacks")
+                         f"{h['tasks_dropped']} tasks that a kept team lacks or whose cost is unknown")
         if h.get("note"):
             lines.append(f"  {h['note']}")
             continue

@@ -34,7 +34,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from agent_cap.routing.export import ROLE_ORDER
+from agent_cap.routing.export import ROLE_ORDER, served_model
 from agent_cap.routing.headroom import _best_team, _mean, _oracle, _round, _team_score, build_matrix
 
 EPS = 1e-9
@@ -53,8 +53,11 @@ def load_choices(paths: Sequence[Path]) -> List[Dict[str, Any]]:
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
-            if row.get("task_id") is None or not row.get("team"):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{path}:{n}: not JSON ({e.msg})") from None
+            if not isinstance(row, dict) or row.get("task_id") is None or not row.get("team"):
                 raise ValueError(f"{path}:{n}: a choice needs task_id and team")
             team = row["team"]
             if isinstance(team, dict):
@@ -89,7 +92,7 @@ def role_criticality(matrix: Matrix, roles_of: Mapping[str, Mapping[str, Any]]) 
     for team in matrix["teams"]:
         roles = roles_of[team]
         if set(roles) == {"planner", "executor"}:
-            acc[roles["planner"]["model"], roles["executor"]["model"]] = \
+            acc[served_model(roles["planner"]), served_model(roles["executor"])] = \
                 _team_score(matrix["cells"], matrix["tasks"], team)[0]
     models = sorted({p for p, e in acc if p == e})
     pairs = []
@@ -142,7 +145,8 @@ def _share(flags: Sequence[Optional[bool]]) -> Optional[float]:
 
 
 def _choice_stats(picks: Sequence[str], fixed: str, roles_of: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """Deployment of the picked teams, and how often each role's model differs from the fixed team's."""
+    """Deployment of the picked teams, and how often each role's model or its deployment
+    differs from the fixed team's."""
     self_hosted, hybrid = [], []
     changed: Dict[str, List[bool]] = defaultdict(list)
     for team in picks:
@@ -151,7 +155,8 @@ def _choice_stats(picks: Sequence[str], fixed: str, roles_of: Mapping[str, Mappi
         hybrid.append(None if None in kinds else len(kinds) > 1)
         self_hosted.append((roles.get("executor") or {}).get("self_hosted"))
         for role in set(roles) | set(roles_of[fixed]):
-            changed[role].append((roles.get(role) or {}).get("model") != (roles_of[fixed].get(role) or {}).get("model"))
+            a, b = roles.get(role), roles_of[fixed].get(role)
+            changed[role].append((a and served_model(a)) != (b and served_model(b)))
     return {"self_hosted_executor": _share(self_hosted), "hybrid": _share(hybrid),
             "changed": {role: sum(flags) / len(picks) for role, flags in changed.items()}}
 
@@ -273,6 +278,26 @@ def evaluate_router(matrix: Matrix, roles_of: Mapping[str, Mapping[str, Any]],
     }
 
 
+def _aliases(roles_of: Mapping[str, Mapping[str, Any]]) -> Dict[str, List[str]]:
+    """Team label without deployments -> the teams it can mean."""
+    out: Dict[str, List[str]] = defaultdict(list)
+    for team, roles in roles_of.items():
+        out[",".join(f"{role}={info['model']}" for role, info in roles.items())].append(team)
+    return out
+
+
+def _resolve(choice: Mapping[str, Any], roles_of: Mapping[str, Any], aliases: Mapping[str, Sequence[str]]) -> Mapping[str, Any]:
+    """The choice with a team of the table. A label may leave out ``@self-hosted`` where the
+    table has only one deployment of those models; otherwise it has to say which."""
+    team = choice["team"]
+    if team in roles_of or team not in aliases:
+        return choice  # known, or unknown to the table: reported as unscored
+    if len(aliases[team]) > 1:
+        raise ValueError(f"router {choice['router']!r}: team {team!r} was run with several deployments, "
+                         f"name one of {', '.join(sorted(aliases[team]))}")
+    return {**choice, "team": aliases[team][0]}
+
+
 def evaluate(rows: Sequence[Mapping[str, Any]], choices: Sequence[Mapping[str, Any]],
              min_coverage: float = 0.95) -> Dict[str, Dict[str, Any]]:
     """``benchmark -> router -> metrics`` for a table and the choices of any number of routers."""
@@ -292,7 +317,9 @@ def evaluate(rows: Sequence[Mapping[str, Any]], choices: Sequence[Mapping[str, A
     for bench, routers in sorted(grouped.items()):
         matrix = build_matrix(by_benchmark[bench], min_coverage)
         roles_of = {r["team"]: r.get("roles") or {} for r in by_benchmark[bench]}
-        out[bench] = {name: evaluate_router(matrix, roles_of, cs) for name, cs in sorted(routers.items())}
+        aliases = _aliases(roles_of)
+        out[bench] = {name: evaluate_router(matrix, roles_of, [_resolve(c, roles_of, aliases) for c in cs])
+                      for name, cs in sorted(routers.items())}
     return out
 
 
@@ -348,7 +375,7 @@ def format_evaluation(result: Mapping[str, Mapping[str, Any]]) -> str:
                 f"  gap closed: {gap}",
                 f"  cost to match: {match}",
                 f"  picks: self-hosted executor {_pct(shown['self_hosted_executor'])}, hybrid {_pct(shown['hybrid'])}",
-                f"  model changed from the best fixed team: {changed}",
+                f"  changed from the best fixed team: {changed}",
             ]
             critical = e["role_criticality"]
             if critical:

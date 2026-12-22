@@ -1,12 +1,13 @@
 """Router benchmark data (docs/router_benchmark.md): export of team runs and headroom."""
 
 import json
+import shutil
 
 import pytest
 
 from agent_cap.routing.cli import main as routing_main
 from agent_cap.routing.evaluate import evaluate, load_choices, random_mix, shapley
-from agent_cap.routing.export import export_runs, load_prices, load_table
+from agent_cap.routing.export import export_runs, load_prices, load_table, manifest_path, team_label, write_table
 from agent_cap.routing.headroom import benchmark_headroom, headroom
 
 PRICES = {"models": {"p": {"input": 0.0, "output": 0.0},
@@ -59,7 +60,7 @@ def test_export_builds_one_row_per_task_and_team(example):
     rows, info = export_runs([root], load_prices(prices))
     assert info["rows"] == 12 and info["teams"] == 3 and info["benchmarks"] == ["bench"]
     assert not info["models_without_price"] and not info["rows_without_cost"]
-    row = next(r for r in rows if r["team"] == "planner=p,executor=c" and r["task_id"] == "t3")
+    row = next(r for r in rows if r["team"] == "planner=p,executor=c@self-hosted" and r["task_id"] == "t3")
     assert row["success"] is True and row["deployment"] == "hybrid" and row["task_text"] == "do t3"
     assert row["cost_usd"] == pytest.approx(0.10)
     assert row["tokens_by_role"]["executor"] == {"input_tokens": 50, "cached_tokens": 0,
@@ -88,7 +89,7 @@ def test_headroom_of_the_documented_example(example):
     rows, _ = export_runs([root], load_prices(prices))
     h = benchmark_headroom(rows, splits=0)
     assert (h["tasks"], h["teams"], h["runs_per_cell"]) == (4, 3, 1.0)
-    assert h["best_fixed_team"] == "planner=p,executor=c"
+    assert h["best_fixed_team"] == "planner=p,executor=c@self-hosted"
     assert h["best_fixed_accuracy"] == 0.75 and h["oracle_accuracy"] == 1.0 and h["headroom"] == 0.25
     assert h["best_fixed_cost_usd"] == pytest.approx(0.10) and h["oracle_cost_usd"] == pytest.approx(0.04)
     assert h["oracle_cost_ratio"] == pytest.approx(0.4)
@@ -146,7 +147,7 @@ def test_cli_export_then_headroom(example, capsys):
     assert "per-task oracle" in text and "+25.0 points" in text and "(0.40x)" in text
     assert "upper bound" in text  # one run per team and task
     saved = json.loads((table.parent / "headroom.json").read_text())
-    assert saved["bench"]["headroom"] == 0.25
+    assert saved["result"]["bench"]["headroom"] == 0.25 and saved["settings"]["splits"] == 0
     assert headroom(load_table(table), splits=0)["bench"]["oracle_accuracy"] == 1.0
 
 
@@ -181,9 +182,9 @@ def test_export_reads_results_jsonl_with_turn_stats(tmp_path):
     prices = {"big": {"input": 10.0, "output": 100.0, "cached_input": 1.0, "self_hosted": False},
               "small": {"input": 1.0, "output": 1.0, "cached_input": 0.0, "self_hosted": True}}
     rows, info = export_runs([tmp_path], prices)
-    assert info["rows"] == 2 and info["runs"] == 1 and not info["runs_skipped"]
+    assert info["rows"] == 2 and len(info["runs"]) == 1 and not info["runs_skipped"]
     row = rows[0]
-    assert row["benchmark"] == "bench2" and row["team"] == "planner=big,executor=small"
+    assert row["benchmark"] == "bench2" and row["team"] == "planner=big,executor=small@self-hosted"
     assert row["deployment"] == "hybrid" and row["success"] is True and row["num_requests"] == 3
     # planner: 100 in at $10/M + 100 out at $100/M; executor: 100 uncached in + 2000 out at $1/M, 100 cached free
     assert row["cost_usd_by_role"] == {"planner": pytest.approx(0.011), "executor": pytest.approx(0.0021)}
@@ -200,7 +201,7 @@ def test_a_directory_with_both_layouts_is_read_once(example):
         "task_id": "t1", "eval_passed": True,
         "turn_stats": [{"role": "executor", "model": "a", "input_tokens": 1, "output_tokens": 1}]}) + "\n")
     rows, info = export_runs([root], load_prices(prices))
-    assert info["rows"] == 12 and info["runs"] == 3
+    assert info["rows"] == 12 and len(info["runs"]) == 3
 
 
 def test_cli_names_the_benchmark_and_fills_task_texts(tmp_path, capsys):
@@ -216,12 +217,12 @@ def test_cli_names_the_benchmark_and_fills_task_texts(tmp_path, capsys):
     rows = load_table(table)
     assert {r["benchmark"] for r in rows} == {"mybench"} and len(rows) == 4
     assert {r["task_id"]: r["task_text"] for r in rows} == {"t1": "first", "t2": "second"}
-    assert {r["team"]: r["deployment"] for r in rows} == {"planner=big,executor=small": "hybrid",
+    assert {r["team"]: r["deployment"] for r in rows} == {"planner=big,executor=small@self-hosted": "hybrid",
                                                            "planner=big,executor=big": "api"}
     assert routing_main(["headroom", "--table", str(table), "--splits", "0"]) == 0
     out = capsys.readouterr().out
     assert "mybench: 2 tasks, 2 teams" in out and "best single model" in out
-    assert json.loads((tmp_path / "headroom.json").read_text())["mybench"]["best_single_model_accuracy"] == 1.0
+    assert json.loads((tmp_path / "headroom.json").read_text())["result"]["mybench"]["best_single_model_accuracy"] == 1.0
 
 
 # --------------------------------------------------------------------------- #
@@ -240,10 +241,11 @@ def _choices(path, picks, **fields):
 
 def _table(cells):
     """Rows from {task: {(planner, executor): (success, cost)}}; model names ending in _local are self-hosted."""
-    return [{"benchmark": "bench", "task_id": task, "team": f"planner={p},executor={e}", "success": ok, "cost_usd": cost,
+    rows = [{"benchmark": "bench", "task_id": task, "success": ok, "cost_usd": cost,
              "roles": {"planner": {"model": p, "self_hosted": p.endswith("_local")},
                        "executor": {"model": e, "self_hosted": e.endswith("_local")}}}
             for task, teams in cells.items() for (p, e), (ok, cost) in teams.items()]
+    return [{**r, "team": team_label(r["roles"])} for r in rows]
 
 
 def test_evaluate_the_documented_example(example, tmp_path, capsys):
@@ -253,7 +255,7 @@ def test_evaluate_the_documented_example(example, tmp_path, capsys):
     routing_main(["export", "--runs", str(root), "--prices", str(prices), "--out", str(table)])
     choices = _choices(tmp_path / "myrouter.jsonl", {"t1": A, "t2": B, "t3": C, "t4": C})
     assert routing_main(["evaluate", "--table", str(table), "--choices", str(choices)]) == 0
-    e = json.loads((tmp_path / "router_eval.json").read_text())["bench"]["myrouter"]
+    e = json.loads((tmp_path / "router_eval.json").read_text())["result"]["bench"]["myrouter"]
     assert e["headroom"] == 0.25 and e["gap_closed"] == 0.0
     assert e["cost_to_match"] == pytest.approx(0.625)
     s = e["settings"][0]
@@ -341,7 +343,7 @@ def test_role_changes_against_the_bottleneck_role():
     rows = _table({f"t{i}": teams for i in range(4)})
     base = {"benchmark": "bench", "router": "r", "setting": "", "split": "0", "router_cost_usd": 0.0}
     e = evaluate(rows, [{**base, "task_id": f"t{i}", "team": "planner=w,executor=w"} for i in range(4)])["bench"]["r"]
-    assert e["best_fixed_teams"] == ["planner=w,executor=s_local"]
+    assert e["best_fixed_teams"] == ["planner=w,executor=s_local@self-hosted"]
     assert e["role_criticality"] == {"planner": 0.0, "executor": 1.0, "pairs": 1, "bottleneck": "executor"}
     assert e["role_changed_most"] == "executor" and e["changes_bottleneck_role"] is True
     assert e["cost_to_match"] is None  # never as accurate as the fixed team
@@ -352,3 +354,126 @@ def test_random_mix_uses_the_hull_and_its_ends():
     assert random_mix(points, 3.0) == {"cheap": pytest.approx(0.5), "good": pytest.approx(0.5)}  # 60%, "bad" gives 50%
     assert random_mix(points, 0.5) == {"cheap": 1.0} and random_mix(points, 20.0) == {"good": 1.0}
     assert random_mix({"a": (0.4, None)}, 1.0) is None
+
+
+# --------------------------------------------------------------------------- #
+# The table is derived data: nothing may change its results silently
+# --------------------------------------------------------------------------- #
+
+def test_a_run_found_twice_counts_once(example):
+    """Overlapping paths and a copied directory are not repeated runs."""
+    root, prices = example
+    shutil.copytree(root / "A", root / "A_backup")
+    rows, info = export_runs([root, root / "A"], load_prices(prices))
+    assert info["rows"] == 12 and len(info["runs"]) == 3 and len(info["runs_duplicate"]) == 2
+    assert benchmark_headroom(rows, splits=0)["runs_per_cell"] == 1.0
+
+
+def test_api_and_self_hosted_deployments_of_a_model_are_two_teams(tmp_path):
+    _write_run(tmp_path, "api", "m", {"t1"}, 10_000)
+    _write_run(tmp_path, "local", "m", {"t1", "t2"}, 10_000, local=True)
+    prices = {"p": {"input": 0, "output": 0, "cached_input": 0}, "m": {"input": 0, "output": 1.0, "cached_input": 0},
+              "m@self-hosted": {"input": 0, "output": 0.1, "cached_input": 0}}
+    rows, info = export_runs([tmp_path], prices)
+    assert {r["team"]: r["cost_usd"] for r in rows} == {"planner=p,executor=m": pytest.approx(0.01),
+                                                        "planner=p,executor=m@self-hosted": pytest.approx(0.001)}
+    assert not info["self_hosted_priced_as_api"]
+    assert benchmark_headroom(rows, splits=0)["best_fixed_team"] == "planner=p,executor=m@self-hosted"
+
+
+def test_choice_labels_may_leave_out_the_deployment_unless_ambiguous():
+    choice = {"benchmark": None, "router": "r", "setting": "", "split": "0", "router_cost_usd": 0.0, "task_id": "t1"}
+    plain = {**choice, "team": "planner=x,executor=y_local"}
+    rows = _table({"t1": {("x", "y_local"): (True, 1.0), ("x", "x"): (False, 1.0)}})
+    e = evaluate(rows, [plain])["bench"]["r"]
+    assert e["unscored_tasks"] == 0 and e["settings"][0]["hybrid"] == 1.0
+    # the same two models, each self-hosted in one of two teams: the label could mean either
+    other = {"planner": {"model": "x", "self_hosted": True}, "executor": {"model": "y_local", "self_hosted": False}}
+    rows.append({**rows[0], "roles": other, "team": team_label(other)})
+    with pytest.raises(ValueError, match="several deployments"):
+        evaluate(rows, [plain])
+
+
+def test_lost_request_rows_make_a_cost_unknown_not_wrong(example, tmp_path, capsys):
+    root, prices = example
+    f = next((root / "C").rglob("detailed-results_*.jsonl"))
+    lines = f.read_text().splitlines()
+    f.write_text("\n".join([lines[0], lines[1][:20]] + lines[2:]) + "\n")  # one of t1's executor requests
+    table = tmp_path / "table.jsonl"
+    assert routing_main(["export", "--runs", str(root), "--prices", str(prices), "--out", str(table)]) == 0
+    err = capsys.readouterr().err
+    assert f"{f}:2" in err and "do not add up" in err
+    cost = {r["task_id"]: r["cost_usd"] for r in load_table(table) if "executor=c" in r["team"]}
+    assert cost["t1"] is None and cost["t2"] == pytest.approx(0.10)
+
+
+def test_a_few_unknown_costs_do_not_hide_all_the_others():
+    x, y = ("x", "x"), ("y", "y")
+    cells = {f"t{i}": {x: (True, 1.0), y: (i % 2 == 0, 0.5)} for i in range(40)}
+    cells["t0"][x] = (True, None)
+    h = benchmark_headroom(_table(cells), splits=0)
+    assert h["tasks"] == 39 and h["tasks_dropped"] == 1 and h["best_fixed_cost_usd"] == 1.0
+    for i in range(10):  # a quarter of the tasks: no longer a detail to leave out
+        cells[f"t{i}"][x] = (True, None)
+    h = benchmark_headroom(_table(cells), splits=0)
+    assert h["tasks"] == 40 and h["best_fixed_cost_usd"] is None
+
+
+def test_manifest_describes_the_table_and_its_inputs(example, tmp_path, capsys):
+    root, prices = example
+    table = tmp_path / "table.jsonl"
+    export = ["export", "--runs", str(root), "--prices", str(prices), "--out", str(table)]
+    routing_main(export)
+    first, m = table.read_bytes(), json.loads(manifest_path(table).read_text())
+    assert {r["teams"][0]: r["accuracy"] for r in m["runs"]} == {
+        "planner=p,executor=a": 0.5, "planner=p,executor=b": 0.5, "planner=p,executor=c@self-hosted": 0.75}
+    assert set(m["prices_usd_per_1m"]) == {"p", "a", "b", "c"} and m["self_hosted_priced_as_api"] == ["c"]
+    routing_main(export)
+    assert table.read_bytes() == first  # exporting again changes nothing
+    routing_main(["headroom", "--table", str(table), "--splits", "0"])
+    result = json.loads((tmp_path / "headroom.json").read_text())
+    assert result["table"]["sha256"] == m["table"]["sha256"]
+    capsys.readouterr()
+    table.write_bytes(b"".join(first.splitlines(keepends=True)[1:]))
+    routing_main(["headroom", "--table", str(table), "--splits", "0"])
+    assert "was changed after its export" in capsys.readouterr().err
+
+
+def test_table_versions(tmp_path):
+    """Old rows are upgraded when read, unknown fields are kept, damage and newer versions are refused."""
+    roles = {"planner": {"model": "p", "self_hosted": False}, "executor": {"model": "m", "self_hosted": True}}
+    t = tmp_path / "t.jsonl"
+    write_table([{"team": "planner=p,executor=m", "roles": roles, "added_later": 1}], t)
+    assert load_table(t) == [{"team": "planner=p,executor=m@self-hosted", "roles": roles, "added_later": 1}]
+    write_table([{"schema": 99}], t)
+    with pytest.raises(ValueError, match="schema 99"):
+        load_table(t)
+    t.write_text('{"team": "a"}\n{"team": \n')
+    with pytest.raises(ValueError, match="line 2 is damaged"):
+        load_table(t)
+
+
+def test_an_interrupted_write_leaves_the_old_file(tmp_path):
+    t = tmp_path / "t.jsonl"
+    write_table([{"team": "old"}], t)
+
+    def rows():
+        yield {"team": "new"}
+        raise RuntimeError("killed")
+    with pytest.raises(RuntimeError):
+        write_table(rows(), t)
+    assert load_table(t)[0]["team"] == "old" and list(tmp_path.iterdir()) == [t]
+
+
+def test_one_unreadable_run_does_not_stop_the_export(example):
+    root, prices = example
+    next((root / "B").rglob("metadata_*.json")).write_text('{"model_config": ')
+    rows, info = export_runs([root], load_prices(prices))
+    assert info["rows"] == 8 and len(info["runs_skipped"]) == 1
+
+
+def test_engine_samples_survive_a_sampler_killed_mid_line(tmp_path, capsys):
+    from agent_cap.metrics.engine import load_samples
+    f = tmp_path / "engine_metrics.jsonl"
+    f.write_text('{"t_ms": 1}\n{"t_ms": 2}\n{"t_ms"')
+    assert load_samples(f) == [{"t_ms": 1}, {"t_ms": 2}] and "unreadable" in capsys.readouterr().err
