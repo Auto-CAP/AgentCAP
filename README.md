@@ -181,6 +181,7 @@ python -m agent_cap.metrics report --results results/harbor/<team job>/results.j
 ```
 
 The questions, their metrics and an example: [docs/multi_agent.md](docs/multi_agent.md).
+To compare an H100 with an H200, step by step: [docs/gpu_compare.md](docs/gpu_compare.md).
 Kernel-level profiling (`python -m agent_cap.profiling`) is deferred; see
 [docs/profiling.md](docs/profiling.md).
 

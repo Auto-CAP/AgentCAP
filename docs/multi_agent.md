@@ -169,31 +169,7 @@ speed and not memory size.
 | Qwen3.8-27B-FP8, vLLM | `serve_qwen38_27b_fp8_vllm_{h100x2,h200x2}_compare.yaml` | 2 | the main result: the model fits both GPUs easily |
 | DeepSeek-V4.1-Flash-1214, SGLang | `serve_dsv41_flash_1214_sglang_{h100x4,h200x4}_compare.yaml` | 4 | a second, larger model; see the limits below |
 
-1. Start both servers (the commands are at the top of the files). For DeepSeek
-   start the H100 server first: the H200 server takes its KV pool size from it.
-   The log of the second server lists what still differs between the two: check
-   that nothing but the GPU affects speed.
-2. Run the same tasks against both, one after the other. Qwen:
-
-   ```bash
-   MODEL=Qwen/Qwen3.8-27B-FP8 CONTEXT_WINDOW=262144 MAX_TOKENS=65536 TAG=qwen38-h100x2 \
-     BASE_URL=http://localhost:30000/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
-   MODEL=Qwen/Qwen3.8-27B-FP8 CONTEXT_WINDOW=262144 MAX_TOKENS=65536 TAG=qwen38-h200x2 \
-     BASE_URL=http://localhost:30001/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
-   ```
-
-   DeepSeek:
-
-   ```bash
-   MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 CONCURRENCY=2 TAG=dsv41-h100x4 \
-     BASE_URL=http://localhost:30000/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
-   MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 CONCURRENCY=2 TAG=dsv41-h200x4 \
-     BASE_URL=http://localhost:30001/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
-   ```
-
-   The DeepSeek servers run 6 requests at once: two teams of three agents. With
-   more tasks at once, calls also wait for a place in the batch.
-3. Compare the two `results.jsonl` with `validate`, as above.
+The commands, step by step: [gpu_compare.md](gpu_compare.md).
 
 With the KV pool left to the engine (`KV_POOL_BYTES` or `KV_POOL_FROM` empty),
 the H200 server uses all of its memory. Comparing that run with the capped one
