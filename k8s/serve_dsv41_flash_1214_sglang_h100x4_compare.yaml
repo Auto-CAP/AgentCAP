@@ -1,0 +1,179 @@
+# GPU A of the faster-GPU comparison (docs/multi_agent.md): DeepSeek-V4.1-Flash-1214 on 4x H100 80GB.
+# GPU B is serve_dsv41_flash_1214_sglang_h200x4_compare.yaml. Start this one first.
+#
+# Both files run the same script with the same engine settings; only the GPU, the names and the two
+# GPU_SETUP / KV_POOL_FROM variables differ (tests/test_compare_manifests.py checks it). The settings
+# are the ones the model needs to fit here (307 GB of weights on 320 GB): no CUDA graphs, 1024-token
+# prefill chunks, 6 running requests, 128k context. Change a setting in both files or in neither.
+#
+#   kubectl -n eidf230ns create -f k8s/serve_dsv41_flash_1214_sglang_h100x4_compare.yaml
+#   kubectl -n eidf230ns logs -l app=sglang-dsv41-cmp-h100x4 -f    # wait for "compare: h100x4 is up"
+#   bash k8s/port_forward_llm.sh sglang-dsv41-cmp-h100x4 30000
+#
+# Stop (frees the 4 GPUs):
+#   kubectl -n eidf230ns delete job,svc -l app=sglang-dsv41-cmp-h100x4
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: sglang-dsv41-cmp-h100x4-
+  namespace: eidf230ns
+  labels:
+    app: sglang-dsv41-cmp-h100x4
+    kueue.x-k8s.io/queue-name: eidf230ns-user-queue
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels:
+        app: sglang-dsv41-cmp-h100x4
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+      securityContext:
+        fsGroup: 2000
+        fsGroupChangePolicy: OnRootMismatch
+      volumes:
+        - name: llm-cache
+          persistentVolumeClaim:
+            claimName: llm-cache-pvc
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Gi
+      containers:
+        - name: sglang
+          image: lmsysorg/sglang:v1.0.0-cu130@sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              nvidia-smi -L
+
+              MODEL_ID="deepseek-ai/DeepSeek-V4.1-Flash-1214"
+              MODEL_DIR="/workspace/models/DeepSeek-V4.1-Flash-1214"
+              SETUP_DIR="/workspace/gpu-compare/dsv41-flash-1214"   # on the shared volume: one file per GPU
+              mkdir -p "$MODEL_DIR" "$SETUP_DIR"
+
+              # The KV pool: KV_POOL_TOKENS if given, else that of the KV_POOL_FROM server, else all that fits.
+              if [ -z "$KV_POOL_TOKENS" ] && [ -n "$KV_POOL_FROM" ]; then
+                if [ ! -f "$SETUP_DIR/$KV_POOL_FROM.json" ]; then
+                  echo "compare: start the $KV_POOL_FROM server first, or set KV_POOL_TOKENS: $SETUP_DIR/$KV_POOL_FROM.json is missing"
+                  exit 1
+                fi
+                KV_POOL_TOKENS="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["max_total_num_tokens"])' "$SETUP_DIR/$KV_POOL_FROM.json")"
+              fi
+              KV_POOL=()
+              if [ -n "$KV_POOL_TOKENS" ]; then KV_POOL=(--max-total-tokens "$KV_POOL_TOKENS"); fi
+
+              python3 - "$MODEL_ID" "$MODEL_DIR" <<'PY'
+              import sys
+              from huggingface_hub import snapshot_download
+              model_id, local_dir = sys.argv[1], sys.argv[2]
+              print(f"Downloaded/verified {model_id} at", snapshot_download(repo_id=model_id, local_dir=local_dir, max_workers=16))
+              PY
+              mkdir -p /workspace/sglang-cache /root/.cache
+              ln -sfn /workspace/sglang-cache /root/.cache/sglang
+
+              # Once the server is up, keep its settings as resolved, and list those that differ from KV_POOL_FROM's.
+              python3 - "$SETUP_DIR" "$GPU_SETUP" "$KV_POOL_FROM" <<'PY' &
+              import json, os, sys, time, urllib.request
+              setup_dir, name, other = sys.argv[1:4]
+              def get(path):
+                  return urllib.request.urlopen("http://127.0.0.1:8000" + path, timeout=30).read()
+              while True:
+                  try:
+                      get("/health")
+                      info = json.loads(get("/server_info"))
+                      break
+                  except (OSError, ValueError):
+                      time.sleep(10)
+              path = f"{setup_dir}/{name}.json"
+              with open(path + ".tmp", "w") as f:
+                  json.dump(info, f, indent=1)
+              os.replace(path + ".tmp", path)
+              print(f"compare: {name} is up, KV pool {info['max_total_num_tokens']} tokens, settings in {path}", flush=True)
+              if other:
+                  base = json.load(open(f"{setup_dir}/{other}.json"))
+                  skip = {"startup_time", "internal_states", "random_seed", "launch_command"}
+                  diff = {k: (base.get(k), info.get(k)) for k in sorted((base.keys() | info.keys()) - skip) if base.get(k) != info.get(k)}
+                  print(f"compare: {len(diff)} settings differ from {other}", flush=True)
+                  for k, (a, b) in diff.items():
+                      print(f"compare:   {k}: {other} {a!r}, {name} {b!r}", flush=True)
+              PY
+
+              echo "compare: starting $GPU_SETUP, KV pool ${KV_POOL_TOKENS:-as large as fits}"
+              exec python3 -m sglang.launch_server \
+                --model-path "$MODEL_DIR" \
+                --served-model-name "$MODEL_ID" \
+                --trust-remote-code \
+                --host 0.0.0.0 --port 8000 \
+                --tp 4 \
+                --ep-size 4 \
+                --mem-fraction-static 0.950 \
+                "${KV_POOL[@]}" \
+                --disable-decode-cuda-graph \
+                --disable-prefill-cuda-graph \
+                --chunked-prefill-size 1024 \
+                --max-running-requests 6 \
+                --context-length 131072 \
+                --attention-backend dsv4 \
+                --moe-runner-backend flashinfer_mxfp4 \
+                --engram-config '{"placement": "cpu"}' \
+                --reasoning-parser auto \
+                --tool-call-parser auto \
+                --enable-cache-report \
+                --enable-metrics
+          ports:
+            - containerPort: 8000
+          env:
+            - name: GPU_SETUP
+              value: h100x4
+            - name: KV_POOL_FROM
+              value: ""
+            - name: KV_POOL_TOKENS
+              value: ""
+            - name: HF_HOME
+              value: /workspace/hf_cache
+            - name: HF_HUB_ENABLE_HF_TRANSFER
+              value: "1"
+            - name: HF_XET_HIGH_PERFORMANCE
+              value: "1"
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /workspace/flashinfer-cache
+            - name: TRITON_CACHE_DIR
+              value: /workspace/triton-cache
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            requests:
+              cpu: "16"
+              memory: 256Gi
+              nvidia.com/gpu: "4"
+            limits:
+              cpu: "48"
+              memory: 640Gi
+              nvidia.com/gpu: "4"
+          volumeMounts:
+            - name: llm-cache
+              mountPath: /workspace
+            - name: dshm
+              mountPath: /dev/shm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-dsv41-cmp-h100x4
+  namespace: eidf230ns
+  labels:
+    app: sglang-dsv41-cmp-h100x4
+spec:
+  selector:
+    app: sglang-dsv41-cmp-h100x4
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: NodePort

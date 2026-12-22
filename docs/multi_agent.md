@@ -136,7 +136,8 @@ prefill time includes any time a call queued in the engine. Exact definitions:
 1. Run the team on GPU A (e.g. H100) and on GPU B (e.g. H200): same tasks, same
    model, and **the same engine settings**. A different batch limit, prefill
    chunk size, context length or CUDA graph setting changes the speed of the
-   calls too, and would be counted as the GPU's.
+   calls too, and would be counted as the GPU's. For DeepSeek-V4.1-Flash there
+   is a [matched pair of deployments](#a-matched-pair-h100-and-h200).
 2. Compare the two runs:
 
    ```bash
@@ -156,6 +157,41 @@ tasks differ by chance. Before GPU B is available, predict from GPU A alone,
 with B's speed-ups from the spec sheet: e.g. `--prefill-factor 1
 --decode-factor 1.43` for H100 → H200 (HBM bandwidth 3.35 → 4.8 TB/s, the same
 compute).
+
+### A matched pair: H100 and H200
+
+`k8s/serve_dsv41_flash_1214_sglang_h100x4_compare.yaml` and
+`..._h200x4_compare.yaml` serve DeepSeek-V4.1-Flash-1214 with SGLang and the
+same settings on 4 GPUs each.
+
+1. Start the H100 server, and the H200 server once the first is up (the
+   commands are at the top of the files). The second takes the KV pool size of
+   the first, so that the comparison measures speed and not memory size. Its log
+   ends with the settings that still differ, as the engines resolved them: check
+   that none of them affects speed.
+2. Run the same tasks against both, one after the other:
+
+   ```bash
+   MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 CONCURRENCY=2 TAG=dsv41-h100x4 \
+     BASE_URL=http://localhost:30000/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
+   MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 CONCURRENCY=2 TAG=dsv41-h200x4 \
+     BASE_URL=http://localhost:30001/v1 bash scripts/queue_nl2repo_dsh.sh team2-full
+   ```
+
+   The servers run 6 requests at once: two teams of three agents. With more
+   tasks at once, calls also wait for a place in the batch.
+3. Compare the two `results.jsonl` with `validate`, as above.
+
+What this pair can and cannot show:
+
+- The model barely fits on 4× H100 (307 GB of weights on 320 GB), so both run
+  without CUDA graphs and with small prefill chunks. The CPU then takes a larger
+  part of each step, which no GPU shortens, so the speedup is **probably smaller**
+  than between two servers with room to spare.
+- Its Engram tables are looked up in CPU memory, so the two hosts' CPUs are part
+  of the comparison.
+- With `KV_POOL_FROM` empty, the H200 server uses all of its memory. Comparing
+  that run with the capped one shows what the extra memory adds.
 
 ### Potential conclusions
 
